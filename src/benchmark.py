@@ -1,4 +1,5 @@
 """Main benchmark orchestrator."""
+
 import json
 import time
 from dataclasses import dataclass, asdict
@@ -17,16 +18,17 @@ from src.executor import execute_code, ExecutionResult
 @dataclass
 class BenchmarkResult:
     """Result for a single problem-model combination."""
-    problem_id: str
-    problem_title: str
-    difficulty: str
-    model: str
-    passed: bool
-    total_tests: int
-    passed_tests: int
-    api_time: float
+
+    problem_id:     str
+    problem_title:  str
+    difficulty:     str
+    model:          str
+    passed:         bool
+    total_tests:    int
+    passed_tests:   int
+    api_time:       float
     execution_time: float
-    error: Optional[str] = None
+    error:          Optional[str] = None
     generated_code: Optional[str] = None
 
 
@@ -38,73 +40,86 @@ def run_benchmark(
 ) -> list[BenchmarkResult]:
     """
     Run the full benchmark.
-    
+
     Args:
         num_problems: Number of problems to benchmark
-        models: List of models to test (default: both deepseek-chat and deepseek-coder)
+        models: List of models to test (default: all in config)
         output_dir: Directory to save results
         save_code: Whether to save generated code in results
-    
+
     Returns:
         List of BenchmarkResult objects
     """
+
     if models is None:
         models = list(config.MODELS.values())
-    
-    # Initialize
+
+    # ── Header ───────────────────────────────────────────────────
+
     print("=" * 60)
     print("LeetCode Model Benchmark")
     print("=" * 60)
-    
-    # Load dataset
+
+    # ── Load dataset ─────────────────────────────────────────────
+
     print("\n📚 Loading dataset...")
     all_problems = load_leetcode_dataset()
-    
+
     # Check for cached problem set (ensures same problems across model runs)
     problem_set_path = output_dir / "problem_set.json"
+
     if problem_set_path.exists():
         print(f"Loading fixed problem set from {problem_set_path}")
-        import json
+
         with open(problem_set_path) as f:
             problem_ids = set(json.load(f))
+
         problems = [p for p in all_problems if p.id in problem_ids]
         print(f"Loaded {len(problems)} problems from cached set")
+
     else:
         problems = select_problems(all_problems, num_problems=num_problems)
+
         # Save problem IDs for future runs
         output_dir.mkdir(parents=True, exist_ok=True)
-        import json
+
         with open(problem_set_path, "w") as f:
             json.dump([p.id for p in problems], f, indent=2)
+
         print(f"Selected {len(problems)} problems (saved to {problem_set_path})")
-    
-    # Initialize client
+
+    # ── Initialize client ────────────────────────────────────────
+
     print("\n🔌 Connecting to Ollama...")
     client = OllamaClient()
-    
-    # Ensure models are available
+
+    # ── Ensure models are available ──────────────────────────────
+
     print("\n📦 Checking models...")
     ensure_models_available(models, client)
-    
-    # Run benchmark
+
+    # ── Run benchmark ────────────────────────────────────────────
+
     results: list[BenchmarkResult] = []
     output_dir.mkdir(parents=True, exist_ok=True)
-    
+
     print(f"\n🚀 Running benchmark with models: {models}")
     print("-" * 60)
-    
+
     for problem in tqdm(problems, desc="Problems"):
         for model in models:
             result = benchmark_single(client, problem, model, save_code)
             results.append(result)
-            
+
             # Save intermediate results
             _save_results(results, output_dir / "raw_results.json")
-    
+
+    # ── Done ─────────────────────────────────────────────────────
+
     print("\n" + "=" * 60)
     print("Benchmark complete!")
     print("=" * 60)
-    
+
     return results
 
 
@@ -115,7 +130,7 @@ def benchmark_single(
     save_code: bool = True
 ) -> BenchmarkResult:
     """Benchmark a single problem with a single model."""
-    
+
     try:
         # Generate solution
         code, api_time = client.generate_solution(
@@ -123,7 +138,7 @@ def benchmark_single(
             starter_code=problem.starter_code,
             model=model
         )
-        
+
         if not code:
             return BenchmarkResult(
                 problem_id=str(problem.id),
@@ -138,10 +153,10 @@ def benchmark_single(
                 error="No code generated",
                 generated_code=code if save_code else None
             )
-        
+
         # Execute and test
         exec_result = execute_code(code, problem.test_cases, problem.starter_code)
-        
+
         return BenchmarkResult(
             problem_id=str(problem.id),
             problem_title=problem.title,
@@ -155,7 +170,7 @@ def benchmark_single(
             error=exec_result.error,
             generated_code=code if save_code else None
         )
-        
+
     except Exception as e:
         return BenchmarkResult(
             problem_id=str(problem.id),
@@ -173,11 +188,13 @@ def benchmark_single(
 
 def _save_results(results: list[BenchmarkResult], path: Path):
     """Save results to JSON file."""
+
     data = {
         "timestamp": datetime.now().isoformat(),
         "total_results": len(results),
         "results": [asdict(r) for r in results]
     }
+
     with open(path, "w") as f:
         json.dump(data, f, indent=2)
 
@@ -185,6 +202,7 @@ def _save_results(results: list[BenchmarkResult], path: Path):
 if __name__ == "__main__":
     # Quick test with 2 problems
     results = run_benchmark(num_problems=2)
+
     for r in results:
         status = "✅" if r.passed else "❌"
         print(f"{status} {r.problem_title} [{r.model}] - {r.passed_tests}/{r.total_tests}")
