@@ -4,12 +4,20 @@ Benchmark and compare LLMs on LeetCode coding problems. Fine-tune your own model
 
 ## 🏆 Results
 
-| Model | Overall | Easy | Medium | Hard |
-|-------|---------|------|--------|------|
-| deepseek-coder:6.7b-base | 24% | 30.3% | 32.4% | 9.1% |
-| **deepseek-leetcode (3-epoch fine-tuned)** | **34%** | **52%** | **27.8%** | **28.6%** |
+Evaluated locally via Ollama with sandboxed Python test execution against `newfacade/LeetCodeDataset` (raw JSON logs in [`results/summary_base_model.json`](results/summary_base_model.json), [`results/summary.json`](results/summary.json), and [`results/report.md`](results/report.md)):
 
-Fine-tuning improved overall accuracy by **42%** (24% → 34%), with major gains on Easy (+72%) and Hard (+214%) problems.
+| Model | Overall | Easy | Medium | Hard | Avg Gen Time | Avg Exec Time |
+|-------|---------|------|--------|------|--------------|---------------|
+| `deepseek-coder:6.7b-base` | 24.0% (24/100) | 30.3% (10/33) | 32.4% (11/34) | 9.1% (3/33) | 28.15s | 1.597s |
+| **`deepseek-leetcode-p3` (3-epoch 4-bit QLoRA)** | **34.0% (34/100)** | **52.0% (13/25)** | **27.8% (15/54)** | **28.6% (6/21)** | **23.41s** | **1.057s** |
+
+Fine-tuning raised overall pass@1 accuracy from **24.0% to 34.0%** (+42% relative gain), with gains on Easy (+72% relative) and Hard (**3.1×**, +214% relative) problems while reducing average generation latency from `28.15s` to `23.41s`.
+
+### Evaluation notes & known limitations
+
+- **Difficulty mix across runs:** The base-model evaluation (`2025-12-16`) used a `33 Easy / 34 Medium / 33 Hard` sample, while the fine-tuned evaluation (`2025-12-21`) used `25 Easy / 54 Medium / 21 Hard`.
+- **Medium-tier harness errors:** Several Medium failures recorded in [`results/report.md`](results/report.md) stem from test-harness input serialization on linked-list and binary-tree problems (`'list' object has no attribute 'next'` / `'val'`) rather than pure algorithmic errors.
+- **Next rigor step:** Freeze a single deduplicated held-out problem ID split verified disjoint from the training set and add `ListNode`/`TreeNode` wrapper conversions to `src/executor.py`.
 
 ## Quick Start
 
