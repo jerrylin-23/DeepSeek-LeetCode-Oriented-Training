@@ -1,113 +1,178 @@
 #!/usr/bin/env python3
-"""CLI entry point for LeetCode benchmark."""
+"""CLI entry point for Question Gauntlet benchmark (Ollama and Colab/Azure HF GPU)."""
 
 import argparse
+import os
 from pathlib import Path
 
 import config
 from src.benchmark import run_benchmark
+from src.dataset import load_benchmark_split
+from src.executor import verify_harness
 from src.reporter import generate_report
 
 
 def main():
-
     parser = argparse.ArgumentParser(
-        description="Benchmark local LLMs on LeetCode problems using Ollama"
+        description="Benchmark LLMs on Question Gauntlet using Ollama or Hugging Face GPU (Colab/Azure)"
     )
 
     parser.add_argument(
-        "--problems", "-n",
-        type=int,
-        default=config.NUM_PROBLEMS,
-        help=f"Number of problems to benchmark (default: {config.NUM_PROBLEMS})"
+        "--backend",
+        choices=["ollama", "hf"],
+        default="ollama",
+        help="Inference backend: 'ollama' (local) or 'hf' (GPU on Colab/Azure)",
     )
-
     parser.add_argument(
         "--model", "-m",
         type=str,
-        help="Run benchmark for a specific model only (e.g., deepseek-coder:6.7b-instruct)"
+        help="Model name or Hugging Face repo ID (e.g. deepseek-ai/deepseek-coder-6.7b-base)",
     )
-
+    parser.add_argument(
+        "--adapter-path",
+        type=str,
+        default=None,
+        help="Optional PEFT/LoRA adapter directory (for --backend hf)",
+    )
+    parser.add_argument(
+        "--compare-base",
+        action="store_true",
+        help="With --backend hf and --adapter-path, benchmark base and adapter in one GPU load",
+    )
+    parser.add_argument(
+        "--load-in-4bit",
+        action="store_true",
+        help="Force 4-bit NF4 loading on HF backend (auto-enabled on small GPUs if omitted)",
+    )
+    parser.add_argument(
+        "--no-4bit",
+        action="store_true",
+        help="Disable 4-bit quantization on HF backend (use bf16/fp16)",
+    )
+    parser.add_argument(
+        "--plan-mode",
+        action="store_true",
+        help="Evaluate using concise plan-then-code prompting mode",
+    )
+    parser.add_argument(
+        "--split",
+        choices=["legacy", "dev", "test"],
+        default="legacy",
+        help="Benchmark split: legacy (results/problem_set.json), dev (train >= 2024), test (official test)",
+    )
+    parser.add_argument(
+        "--problem-set",
+        type=Path,
+        default=None,
+        help="Explicit frozen problem_set.json path for --split legacy",
+    )
+    parser.add_argument(
+        "--problems", "-n",
+        type=int,
+        default=None,
+        help="Optional cap on number of problems (useful for smoke tests)",
+    )
+    parser.add_argument(
+        "--k",
+        type=int,
+        default=1,
+        help="Number of samples per problem for pass@k (default: 1 greedy)",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.0,
+        help="Sampling temperature (use 0.0 for pass@1 greedy, 0.6 for pass@k)",
+    )
+    parser.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=2048,
+        help="Maximum generated tokens per solution",
+    )
     parser.add_argument(
         "--output", "-o",
         type=Path,
         default=Path("results"),
-        help="Output directory for results (default: results)"
+        help="Output directory for run JSON and markdown report",
     )
-
     parser.add_argument(
         "--no-code",
         action="store_true",
-        help="Don't save generated code in results (saves space)"
+        help="Do not store generated code in the output JSON",
     )
-
     parser.add_argument(
-        "--report-only",
+        "--verify-harness",
         action="store_true",
-        help="Only generate report from existing results"
+        help="Run official tests against reference completions to verify harness integrity and exit",
+    )
+    parser.add_argument(
+        "--report-from",
+        type=Path,
+        default=None,
+        help="Only generate a markdown report from an existing run JSON file",
     )
 
     args = parser.parse_args()
 
-    # ── Report-only mode ─────────────────────────────────────────────
+    if args.verify_harness:
+        problems = load_benchmark_split(
+            split=args.split,
+            problem_set_path=args.problem_set,
+            max_problems=args.problems,
+        )
+        passed, failures = verify_harness(problems)
+        print(f"Harness verification ({args.split}): {passed}/{len(problems)} reference solutions passed")
+        for pid, err in failures:
+            print(f"  FAIL {pid}: {err}")
+        return 0 if not failures else 1
 
-    if args.report_only:
-        results_path = args.output / "raw_results.json"
-
-        if not results_path.exists():
-            print(f"Error: No results file found at {results_path}")
-            print("Run the benchmark first, then use --report-only")
+    if args.report_from:
+        if not args.report_from.exists():
+            print(f"Error: results file not found: {args.report_from}")
             return 1
-
-        report = generate_report(results_path, args.output / "report.md")
-        print(report)
+        report_path = args.report_from.with_suffix(".md")
+        print(generate_report(args.report_from, report_path))
         return 0
 
-    # ── Determine models to run ──────────────────────────────────────
-
     models = None
-
     if args.model:
-        if args.model in config.MODELS:
-            models = [config.MODELS[args.model]]
-        else:
-            models = [args.model]
+        models = [config.MODELS.get(args.model, args.model)]
+    elif args.backend == "hf":
+        models = ["deepseek-ai/deepseek-coder-6.7b-base"]
 
-    # ── Run benchmark ────────────────────────────────────────────────
+    load_4bit = True if args.load_in_4bit else (False if args.no_4bit else None)
+    temperature = args.temperature if (args.k == 1 or args.temperature > 0) else 0.6
 
     try:
-        results = run_benchmark(
+        results, run_file = run_benchmark(
             num_problems=args.problems,
             models=models,
             output_dir=args.output,
-            save_code=not args.no_code
+            save_code=not args.no_code,
+            backend=args.backend,
+            split=args.split,
+            problem_set_path=args.problem_set,
+            adapter_path=args.adapter_path,
+            compare_base=args.compare_base,
+            load_in_4bit=load_4bit,
+            plan_mode=args.plan_mode,
+            num_samples=args.k,
+            temperature=temperature,
+            max_new_tokens=args.max_new_tokens,
+            hf_token=os.getenv("HF_TOKEN"),
         )
-
     except ConnectionError as e:
-        print(f"\n❌ Error: {e}")
-        print("\nTo start Ollama:")
-        print("  1. Install: brew install ollama")
-        print("  2. Start: ollama serve")
-        print("  3. Pull models: ollama pull deepseek-coder:6.7b-instruct")
+        print(f"Error: {e}")
         return 1
 
-    # ── Generate report ──────────────────────────────────────────────
-
-    print("\n📊 Generating report...")
-
-    report = generate_report(
-        args.output / "raw_results.json",
-        args.output / "report.md"
-    )
+    report_path = run_file.with_suffix(".md")
+    report = generate_report(run_file, report_path)
     print(report)
-
-    # ── Summary ──────────────────────────────────────────────────────
-
     passed = sum(1 for r in results if r.passed)
-    print(f"\n✅ Total passed: {passed}/{len(results)}")
-
+    print(f"Total passed across all rows: {passed}/{len(results)}")
     return 0
 
 
 if __name__ == "__main__":
-    exit(main())
+    raise SystemExit(main())

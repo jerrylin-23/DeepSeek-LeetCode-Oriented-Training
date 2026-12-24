@@ -1,208 +1,310 @@
-"""Main benchmark orchestrator."""
+"""Main benchmark orchestrator supporting Ollama and Colab/Azure Hugging Face GPUs."""
+
+from __future__ import annotations
 
 import json
-import time
-from dataclasses import dataclass, asdict
+import math
+import re
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from tqdm import tqdm
+try:
+    from tqdm import tqdm
+except ImportError:
+    def tqdm(iterable, **kwargs):
+        return iterable
 
 import config
-from src.dataset import Problem, load_leetcode_dataset, select_problems
-from src.ollama_client import OllamaClient, ensure_models_available
-from src.executor import execute_code, ExecutionResult
+from src.dataset import Problem, load_benchmark_split
+from src.executor import execute_code
+from src.ollama_client import OllamaClient, ensure_models_available, prompt_template_hash
 
 
 @dataclass
 class BenchmarkResult:
-    """Result for a single problem-model combination."""
+    """Result for a single problem-model evaluation."""
 
-    problem_id:     str
-    problem_title:  str
-    difficulty:     str
-    model:          str
-    passed:         bool
-    total_tests:    int
-    passed_tests:   int
-    api_time:       float
+    problem_id: str
+    problem_title: str
+    difficulty: str
+    model: str
+    passed: bool
+    total_tests: int
+    passed_tests: int
+    api_time: float
     execution_time: float
-    error:          Optional[str] = None
+    error: Optional[str] = None
+    error_type: Optional[str] = None
+    infra_error: bool = False
+    stop_reason: Optional[str] = None
+    generated_tokens: Optional[int] = None
+    num_samples: int = 1
+    samples_passed: int = 0
+    question_id: Optional[int] = None
+    estimated_date: Optional[str] = None
     generated_code: Optional[str] = None
 
 
+def unbiased_pass_at_k(n: int, c: int, k: int) -> float:
+    """Unbiased estimator of pass@k from Chen et al. (Codex)."""
+    if n < k or k <= 0:
+        return 1.0 if c > 0 else 0.0
+    if n - c < k:
+        return 1.0
+    return 1.0 - math.comb(n - c, k) / math.comb(n, k)
+
+
+def _safe_slug(name: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", name).strip("_")[:64]
+
+
 def run_benchmark(
-    num_problems: int = config.NUM_PROBLEMS,
+    num_problems: Optional[int] = None,
     models: Optional[list[str]] = None,
     output_dir: Path = Path("results"),
-    save_code: bool = True
-) -> list[BenchmarkResult]:
+    save_code: bool = True,
+    backend: str = "ollama",
+    split: str = "legacy",
+    problem_set_path: Optional[Path] = None,
+    adapter_path: Optional[str] = None,
+    compare_base: bool = False,
+    load_in_4bit: Optional[bool] = None,
+    plan_mode: bool = False,
+    num_samples: int = 1,
+    temperature: float = 0.0,
+    max_new_tokens: int = 2048,
+    hf_token: Optional[str] = None,
+) -> tuple[list[BenchmarkResult], Path]:
     """
-    Run the full benchmark.
+    Run the benchmark on a frozen split (`legacy`, `dev`, or `test`) using either
+    local Ollama or direct Hugging Face GPU (`hf`, ideal for Google Colab / Azure).
 
-    Args:
-        num_problems: Number of problems to benchmark
-        models: List of models to test (default: all in config)
-        output_dir: Directory to save results
-        save_code: Whether to save generated code in results
-
-    Returns:
-        List of BenchmarkResult objects
+    Returns `(results, saved_results_path)`.
     """
-
     if models is None:
         models = list(config.MODELS.values())
 
-    # ── Header ───────────────────────────────────────────────────
-
     print("=" * 60)
-    print("LeetCode Model Benchmark")
+    print("Question Gauntlet Benchmark")
     print("=" * 60)
 
-    # ── Load dataset ─────────────────────────────────────────────
+    problems = load_benchmark_split(
+        split=split,
+        problem_set_path=problem_set_path,
+        max_problems=num_problems,
+    )
+    print(f"Loaded {len(problems)} problems for split='{split}'")
 
-    print("\n📚 Loading dataset...")
-    all_problems = load_leetcode_dataset()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    p_hash = prompt_template_hash()
 
-    # Check for cached problem set (ensures same problems across model runs)
-    problem_set_path = output_dir / "problem_set.json"
+    run_specs: list[tuple[str, object, bool]] = []
+    if backend == "hf":
+        from src.hf_client import HFClient
 
-    if problem_set_path.exists():
-        print(f"Loading fixed problem set from {problem_set_path}")
-
-        with open(problem_set_path) as f:
-            problem_ids = set(json.load(f))
-
-        problems = [p for p in all_problems if p.id in problem_ids]
-        print(f"Loaded {len(problems)} problems from cached set")
-
+        base_model_id = models[0]
+        client = HFClient(
+            model_id=base_model_id,
+            adapter_path=adapter_path,
+            load_in_4bit=load_in_4bit,
+            token=hf_token,
+            plan_mode=plan_mode,
+        )
+        if adapter_path and compare_base:
+            run_specs.append((f"{base_model_id} [base]", client, False))
+            run_specs.append((f"{base_model_id} [adapter:{Path(adapter_path).name}]", client, True))
+        elif adapter_path:
+            run_specs.append((f"{base_model_id} [adapter:{Path(adapter_path).name}]", client, True))
+        else:
+            run_specs.append((f"{base_model_id} [base]", client, False))
+    elif backend == "ollama":
+        client = OllamaClient()
+        ensure_models_available(models, client)
+        for model_name in models:
+            run_specs.append((model_name, client, False))
     else:
-        problems = select_problems(all_problems, num_problems=num_problems)
+        raise ValueError(f"Unsupported backend '{backend}'. Choose 'ollama' or 'hf'.")
 
-        # Save problem IDs for future runs
-        output_dir.mkdir(parents=True, exist_ok=True)
+    primary_label = _safe_slug(run_specs[-1][0])
+    run_file = output_dir / f"run_{primary_label}_{split}_k{num_samples}_{p_hash}_{timestamp}.json"
 
-        with open(problem_set_path, "w") as f:
-            json.dump([p.id for p in problems], f, indent=2)
-
-        print(f"Selected {len(problems)} problems (saved to {problem_set_path})")
-
-    # ── Initialize client ────────────────────────────────────────
-
-    print("\n🔌 Connecting to Ollama...")
-    client = OllamaClient()
-
-    # ── Ensure models are available ──────────────────────────────
-
-    print("\n📦 Checking models...")
-    ensure_models_available(models, client)
-
-    # ── Run benchmark ────────────────────────────────────────────
+    metadata = {
+        "timestamp": datetime.now().isoformat(),
+        "backend": backend,
+        "split": split,
+        "problem_set": str(problem_set_path) if problem_set_path else ("results/problem_set.json" if split == "legacy" else split),
+        "problem_count": len(problems),
+        "models": [label for label, _, _ in run_specs],
+        "adapter_path": str(adapter_path) if adapter_path else None,
+        "prompt_hash": p_hash,
+        "num_samples": num_samples,
+        "temperature": temperature,
+        "max_new_tokens": max_new_tokens,
+        "plan_mode": plan_mode,
+    }
 
     results: list[BenchmarkResult] = []
-    output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Running {len(run_specs)} model configuration(s) -> {run_file}")
 
-    print(f"\n🚀 Running benchmark with models: {models}")
-    print("-" * 60)
-
-    for problem in tqdm(problems, desc="Problems"):
-        for model in models:
-            result = benchmark_single(client, problem, model, save_code)
+    for problem in tqdm(problems, desc=f"Benchmark ({split})"):
+        for model_label, client_obj, use_adapter in run_specs:
+            result = benchmark_single(
+                client=client_obj,
+                problem=problem,
+                model_label=model_label,
+                backend=backend,
+                use_adapter=use_adapter,
+                save_code=save_code,
+                num_samples=num_samples,
+                temperature=temperature,
+                max_new_tokens=max_new_tokens,
+            )
             results.append(result)
+            _save_results(results, run_file, metadata)
 
-            # Save intermediate results
-            _save_results(results, output_dir / "raw_results.json")
-
-    # ── Done ─────────────────────────────────────────────────────
-
-    print("\n" + "=" * 60)
-    print("Benchmark complete!")
-    print("=" * 60)
-
-    return results
+    print(f"Benchmark complete. Saved results to {run_file}")
+    return results, run_file
 
 
 def benchmark_single(
-    client: OllamaClient,
+    client,
     problem: Problem,
-    model: str,
-    save_code: bool = True
+    model_label: str,
+    backend: str = "ollama",
+    use_adapter: bool = True,
+    save_code: bool = True,
+    num_samples: int = 1,
+    temperature: float = 0.0,
+    max_new_tokens: int = 2048,
 ) -> BenchmarkResult:
-    """Benchmark a single problem with a single model."""
-
+    """Benchmark a single problem with one model configuration."""
     try:
-        # Generate solution
-        code, api_time = client.generate_solution(
-            problem_description=problem.description,
-            starter_code=problem.starter_code,
-            model=model
-        )
+        if backend == "hf":
+            samples, api_time, meta = client.generate_samples(
+                problem_description=problem.description,
+                starter_code=problem.starter_code,
+                num_samples=num_samples,
+                temperature=temperature,
+                max_new_tokens=max_new_tokens,
+                entry_point=problem.entry_point,
+                use_adapter=use_adapter,
+            )
+        else:
+            samples = []
+            api_time = 0.0
+            meta = {}
+            for _ in range(num_samples):
+                code, dt = client.generate_solution(
+                    problem_description=problem.description,
+                    starter_code=problem.starter_code,
+                    model=model_label,
+                    temperature=temperature,
+                    max_new_tokens=max_new_tokens,
+                    entry_point=problem.entry_point,
+                )
+                samples.append(code)
+                api_time += dt
+                meta = getattr(client, "last_meta", {})
 
-        if not code:
+        if not any(s.strip() for s in samples):
             return BenchmarkResult(
-                problem_id=str(problem.id),
+                problem_id=problem.id,
                 problem_title=problem.title,
                 difficulty=problem.difficulty,
-                model=model,
+                model=model_label,
                 passed=False,
-                total_tests=len(problem.test_cases),
+                total_tests=len(problem.test_cases) or 1,
                 passed_tests=0,
                 api_time=api_time,
                 execution_time=0.0,
                 error="No code generated",
-                generated_code=code if save_code else None
+                error_type="no_code",
+                stop_reason=meta.get("stop_reason"),
+                generated_tokens=meta.get("generated_tokens"),
+                num_samples=num_samples,
+                samples_passed=0,
+                question_id=problem.question_id,
+                estimated_date=problem.estimated_date,
+                generated_code="" if save_code else None,
             )
 
-        # Execute and test
-        exec_result = execute_code(code, problem.test_cases, problem.starter_code)
+        samples_passed = 0
+        total_exec_time = 0.0
+        best_exec = None
+        best_code = samples[0]
 
+        for code in samples:
+            exec_res = execute_code(
+                code=code,
+                test_cases=problem.test_cases,
+                starter_code=problem.starter_code,
+                problem_prompt=problem.prompt,
+                test_code=problem.test,
+                entry_point=problem.entry_point,
+            )
+            total_exec_time += exec_res.execution_time
+            if exec_res.passed:
+                samples_passed += 1
+                if best_exec is None or not best_exec.passed:
+                    best_exec = exec_res
+                    best_code = code
+            elif best_exec is None:
+                best_exec = exec_res
+                best_code = code
+
+        assert best_exec is not None
         return BenchmarkResult(
-            problem_id=str(problem.id),
+            problem_id=problem.id,
             problem_title=problem.title,
             difficulty=problem.difficulty,
-            model=model,
-            passed=exec_result.passed,
-            total_tests=exec_result.total_tests,
-            passed_tests=exec_result.passed_tests,
+            model=model_label,
+            passed=samples_passed > 0,
+            total_tests=best_exec.total_tests,
+            passed_tests=best_exec.passed_tests,
             api_time=api_time,
-            execution_time=exec_result.execution_time,
-            error=exec_result.error,
-            generated_code=code if save_code else None
+            execution_time=total_exec_time,
+            error=None if samples_passed > 0 else best_exec.error,
+            error_type=None if samples_passed > 0 else best_exec.error_type,
+            infra_error=False,
+            stop_reason=meta.get("stop_reason"),
+            generated_tokens=meta.get("generated_tokens"),
+            num_samples=num_samples,
+            samples_passed=samples_passed,
+            question_id=problem.question_id,
+            estimated_date=problem.estimated_date,
+            generated_code=best_code if save_code else None,
         )
 
     except Exception as e:
         return BenchmarkResult(
-            problem_id=str(problem.id),
+            problem_id=problem.id,
             problem_title=problem.title,
             difficulty=problem.difficulty,
-            model=model,
+            model=model_label,
             passed=False,
-            total_tests=len(problem.test_cases),
+            total_tests=len(problem.test_cases) or 1,
             passed_tests=0,
             api_time=0.0,
             execution_time=0.0,
-            error=str(e)[:500]
+            error=str(e)[:500],
+            error_type="infra_error",
+            infra_error=True,
+            num_samples=num_samples,
+            samples_passed=0,
+            question_id=problem.question_id,
+            estimated_date=problem.estimated_date,
         )
 
 
-def _save_results(results: list[BenchmarkResult], path: Path):
-    """Save results to JSON file."""
-
-    data = {
-        "timestamp": datetime.now().isoformat(),
+def _save_results(results: list[BenchmarkResult], path: Path, metadata: dict):
+    """Save benchmark results and metadata to JSON."""
+    payload = {
+        **metadata,
         "total_results": len(results),
-        "results": [asdict(r) for r in results]
+        "results": [asdict(r) for r in results],
     }
-
     with open(path, "w") as f:
-        json.dump(data, f, indent=2)
-
-
-if __name__ == "__main__":
-    # Quick test with 2 problems
-    results = run_benchmark(num_problems=2)
-
-    for r in results:
-        status = "✅" if r.passed else "❌"
-        print(f"{status} {r.problem_title} [{r.model}] - {r.passed_tests}/{r.total_tests}")
+        json.dump(payload, f, indent=2)

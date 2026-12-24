@@ -1,28 +1,56 @@
 """Ollama client for local model inference."""
 
-import re
+import hashlib
+import json
 import time
 from typing import Optional
 
-import requests
+try:
+    import requests
+except ImportError:
+    requests = None
 
 import config
+from src.executor import extract_code
+
+
+PROMPT_TEMPLATE_VERSION = "v2_unified_fenced"
+
+
+def build_leetcode_prompt(problem_description: str, starter_code: str) -> str:
+    """Build the unified LeetCode prompt matching SFT training interface instructions."""
+    prompt = (
+        "Complete the starter code in Python. Keep all class names, method names, "
+        "and parameter names unchanged. Output only one ```python code block with "
+        "the complete solution and no explanation.\n\n"
+        f"Problem:\n{problem_description.strip()}"
+    )
+    if starter_code and starter_code.strip():
+        prompt += f"\n\nStarter code:\n```python\n{starter_code.strip()}\n```"
+    return prompt
+
+
+def prompt_template_hash() -> str:
+    """Stable short hash identifying the prompt template version."""
+    return hashlib.sha256(PROMPT_TEMPLATE_VERSION.encode()).hexdigest()[:8]
 
 
 class OllamaClient:
     """Client for interacting with local Ollama models."""
 
-    def __init__(self, base_url: Optional[str] = None):
+    def __init__(self, base_url: Optional[str] = None, num_ctx: int = 8192):
+        if requests is None:
+            raise ImportError("Install `requests` (`pip install -r requirements.txt`) to use OllamaClient.")
         self.base_url = base_url or config.OLLAMA_BASE_URL
+        self.num_ctx = num_ctx
+        self.last_meta: dict = {}
         self._verify_connection()
 
     def _verify_connection(self):
         """Verify Ollama is running."""
-
         try:
             response = requests.get(f"{self.base_url}/api/tags", timeout=5)
             response.raise_for_status()
-
         except requests.exceptions.ConnectionError:
             raise ConnectionError(
                 f"Cannot connect to Ollama at {self.base_url}. "
@@ -31,32 +59,25 @@ class OllamaClient:
 
     def list_models(self) -> list[str]:
         """List available models."""
-
         response = requests.get(f"{self.base_url}/api/tags")
         response.raise_for_status()
-
         return [m["name"] for m in response.json().get("models", [])]
 
     def pull_model(self, model: str) -> bool:
         """Pull a model if not already available."""
-
         print(f"Pulling model {model}... (this may take a while)")
-
         response = requests.post(
             f"{self.base_url}/api/pull",
             json={"name": model},
             stream=True,
-            timeout=600  # 10 minutes for large model downloads
+            timeout=600,
         )
-
         for line in response.iter_lines():
             if line:
-                import json
                 data = json.loads(line)
                 if "status" in data:
                     print(f"  {data['status']}", end="\r")
-
-        print(f"\n✅ Model {model} ready")
+        print(f"\nModel {model} ready")
         return True
 
     def generate_solution(
@@ -64,26 +85,25 @@ class OllamaClient:
         problem_description: str,
         starter_code: str,
         model: str = "deepseek-coder:6.7b-instruct",
-        max_retries: int = config.MAX_RETRIES
+        max_retries: int = config.MAX_RETRIES,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        max_new_tokens: int = 2048,
+        entry_point: str = "",
     ) -> tuple[str, float]:
-        """
-        Generate a solution for a LeetCode problem.
-
-        Args:
-            problem_description: The problem statement
-            starter_code: The starter code / function signature
-            model: Ollama model to use
-            max_retries: Number of retries on failure
-
-        Returns:
-            Tuple of (code_solution, response_time_seconds)
-        """
-
+        """Generate a Python solution for a LeetCode problem via Ollama."""
         prompt = self._build_prompt(problem_description, starter_code)
 
         for attempt in range(max_retries):
             try:
                 start_time = time.time()
+                options = {
+                    "temperature": temperature,
+                    "num_predict": max_new_tokens,
+                    "num_ctx": self.num_ctx,
+                }
+                if temperature > 0:
+                    options["top_p"] = top_p
 
                 response = requests.post(
                     f"{self.base_url}/api/generate",
@@ -91,20 +111,23 @@ class OllamaClient:
                         "model": model,
                         "prompt": prompt,
                         "stream": False,
-                        "options": {
-                            "temperature": 0.0,   # Deterministic
-                            "num_predict": 2048,   # Max tokens
-                        }
+                        "options": options,
                     },
-                    timeout=config.GENERATION_TIMEOUT
+                    timeout=config.GENERATION_TIMEOUT,
                 )
                 response.raise_for_status()
 
                 response_time = time.time() - start_time
-
                 result = response.json()
-                code = self._extract_code(result.get("response", ""))
-
+                raw_text = result.get("response", "")
+                self.last_meta = {
+                    "stop_reason": result.get("done_reason"),
+                    "prompt_tokens": result.get("prompt_eval_count"),
+                    "generated_tokens": result.get("eval_count"),
+                    "num_ctx": self.num_ctx,
+                    "prompt_hash": prompt_template_hash(),
+                }
+                code = extract_code(raw_text, entry_point=entry_point, starter_code=starter_code)
                 return code, response_time
 
             except requests.exceptions.Timeout:
@@ -112,7 +135,6 @@ class OllamaClient:
                     print(f"Timeout on attempt {attempt + 1}. Retrying...")
                 else:
                     raise
-
             except Exception as e:
                 if attempt < max_retries - 1:
                     print(f"Attempt {attempt + 1} failed: {e}. Retrying...")
@@ -123,99 +145,21 @@ class OllamaClient:
         return "", 0.0
 
     def _build_prompt(self, problem_description: str, starter_code: str) -> str:
-        """Build the prompt for code generation."""
-
-        return f"""You are an expert Python programmer. Solve the following LeetCode problem.
-Return ONLY the complete Python solution code, no explanations.
-
-## Problem
-{problem_description}
-
-## Starter Code
-```python
-{starter_code}
-```
-
-## Solution
-```python
-"""
-
-    def _extract_code(self, response: str) -> str:
-        """Extract Python code from the model response."""
-
-        if not response:
-            return ""
-
-        # The response might be just the code (we prompted with ```python)
-        # Try to find code blocks first
-        code_block_pattern = r"```(?:python)?\n?(.*?)```"
-        matches = re.findall(code_block_pattern, response, re.DOTALL)
-
-        if matches:
-            return max(matches, key=len).strip()
-
-        # Otherwise, assume the response IS the code (common for base models)
-        # Clean up any trailing ``` if present
-        code = response.strip()
-
-        if code.endswith("```"):
-            code = code[:-3].strip()
-
-        return code
+        """Build the prompt matching DeepSeek-Coder base SFT formatting (`### Instruction` / `### Response`)."""
+        user_content = build_leetcode_prompt(problem_description, starter_code)
+        return f"### Instruction:\n{user_content}\n\n### Response:\n```python\n"
 
 
 def ensure_models_available(models: list[str], client: Optional[OllamaClient] = None):
     """Ensure all required models are available in Ollama."""
-
     if client is None:
         client = OllamaClient()
 
     available = client.list_models()
-
     for model in models:
-        # Check if model is available (handle tags like :latest)
         model_name = model.split(":")[0]
-
         if not any(model_name in m for m in available):
             print(f"Model {model} not found. Pulling...")
             client.pull_model(model)
         else:
-            print(f"✅ Model {model} available")
-
-
-if __name__ == "__main__":
-    # Test the client
-    print("Testing Ollama client...")
-
-    try:
-        client = OllamaClient()
-        print(f"Connected to Ollama at {client.base_url}")
-
-        models = client.list_models()
-        print(f"Available models: {models}")
-
-        # Test with a simple problem
-        test_problem = """
-        Given an array of integers nums and an integer target, return indices of the two
-        numbers such that they add up to target.
-        """
-
-        test_starter = """
-class Solution:
-    def twoSum(self, nums: List[int], target: int) -> List[int]:
-        pass
-"""
-
-        print("\nTesting code generation...")
-        model = config.MODELS.get("instruct", "deepseek-coder:6.7b-instruct")
-
-        if model not in models:
-            print(f"Model {model} not found. Run: ollama pull {model}")
-        else:
-            code, response_time = client.generate_solution(test_problem, test_starter, model)
-            print(f"Response time: {response_time:.2f}s")
-            print(f"Generated code:\n{code}")
-
-    except ConnectionError as e:
-        print(f"Error: {e}")
-        print("\nTo start Ollama, run: ollama serve")
+            print(f"Model {model} available")

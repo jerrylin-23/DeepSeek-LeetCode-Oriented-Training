@@ -35,6 +35,20 @@ checkpoint-*/
 hf_merged/
 deepseek-leetcode-*/
 llama_cpp/
+adapter-final/
+adapters/
+
+# Training and Azure ML outputs
+output/
+outputs/
+azureml-logs/
+mlruns/
+wandb/
+trainer_state.json
+training_args.bin
+
+# Evaluation-generated artifacts
+bigcodebench_results/
 
 # IDE
 .idea/

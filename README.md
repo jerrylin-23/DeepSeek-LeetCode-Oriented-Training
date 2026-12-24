@@ -90,6 +90,8 @@ Edit `config.py` to customize:
 - Execution timeouts
 - Ollama base URL
 
+For the larger local-vs-agent benchmark plan, see [AGENT_BENCHMARK_PLAN.md](AGENT_BENCHMARK_PLAN.md).
+
 ## 📝 Key Takeaways
 
 ### Dataset Quality Matters More Than Size
