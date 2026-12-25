@@ -18,34 +18,39 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> None:
-    args = parse_args()
-    import torch
+def merge_adapter(base_model: str, adapter_path: str, output_dir: Path, dtype, token: str | None):
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
-    token = os.getenv("HF_TOKEN")
-
-    print(f"Loading base model {args.base_model} on CPU ({args.dtype})...")
+    print(f"Loading base model {base_model} on CPU ({dtype})...")
     base = AutoModelForCausalLM.from_pretrained(
-        args.base_model,
+        base_model,
         torch_dtype=dtype,
         device_map="cpu",
         low_cpu_mem_usage=True,
         token=token,
         trust_remote_code=True,
     )
-    tokenizer = AutoTokenizer.from_pretrained(str(args.adapter_path), token=token, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(adapter_path, token=token, trust_remote_code=True)
 
-    print(f"Merging adapter from {args.adapter_path}...")
-    merged = PeftModel.from_pretrained(base, str(args.adapter_path)).merge_and_unload()
+    print(f"Merging adapter from {adapter_path}...")
+    merged = PeftModel.from_pretrained(base, adapter_path).merge_and_unload()
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    merged.save_pretrained(str(args.output_dir), safe_serialization=True)
-    tokenizer.save_pretrained(str(args.output_dir))
-    print(f"Saved merged model to {args.output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    merged.save_pretrained(str(output_dir), safe_serialization=True)
+    tokenizer.save_pretrained(str(output_dir))
+    print(f"Saved merged model to {output_dir}")
 
+    return merged, tokenizer
+
+
+def main() -> None:
+    args = parse_args()
+    import torch
+
+    dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float16
+    token = os.getenv("HF_TOKEN")
+    merged, tokenizer = merge_adapter(args.base_model, str(args.adapter_path), args.output_dir, dtype, token)
     if args.push_to_hub:
         print(f"Uploading merged model to Hugging Face: {args.push_to_hub}...")
         merged.push_to_hub(args.push_to_hub, token=token)

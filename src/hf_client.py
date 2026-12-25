@@ -5,25 +5,18 @@ from __future__ import annotations
 import time
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Optional
 
 from src.executor import extract_code
-from src.ollama_client import build_leetcode_prompt, prompt_template_hash
-from training.train_sft import configure_tokenizer_pad_token, format_base_model_pair
+from src.generation import build_leetcode_prompt, prompt_template_hash
+from training.train_sft import (
+    configure_tokenizer_pad_token,
+    format_base_prompt,
+    model_load_kwargs,
+)
 
 
 def build_plan_prompt(problem_description: str, starter_code: str) -> str:
-    """Prompt for concise plan-then-code mode (<= 120-word plan + one ```python block)."""
-    prompt = (
-        "Complete the starter code in Python. Keep all class names, method names, "
-        "and parameter names unchanged. First write a concise plan (under 120 words) "
-        "covering the key invariant, algorithm, complexity, and edge cases. "
-        "Then output one ```python code block with the complete solution.\n\n"
-        f"Problem:\n{problem_description.strip()}"
-    )
-    if starter_code and starter_code.strip():
-        prompt += f"\n\nStarter code:\n```python\n{starter_code.strip()}\n```"
-    return prompt
+    return build_leetcode_prompt(problem_description, starter_code, plan=True)
 
 
 class HFClient:
@@ -32,13 +25,13 @@ class HFClient:
     def __init__(
         self,
         model_id: str,
-        adapter_path: Optional[str] = None,
-        load_in_4bit: Optional[bool] = None,
-        token: Optional[str] = None,
+        adapter_path: str | None = None,
+        load_in_4bit: bool | None = None,
+        token: str | None = None,
         plan_mode: bool = False,
     ):
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        from transformers import AutoModelForCausalLM, AutoTokenizer
 
         self.model_id = model_id
         self.adapter_path = str(adapter_path) if adapter_path else None
@@ -66,35 +59,23 @@ class HFClient:
         self.tokenizer.padding_side = "left"
         self.has_chat_template = bool(getattr(self.tokenizer, "chat_template", None))
 
-        model_kwargs: dict = {
-            "torch_dtype": compute_dtype,
-            "device_map": "auto",
-            "token": token,
-            "trust_remote_code": True,
-        }
-        if self.load_in_4bit:
-            model_kwargs["quantization_config"] = BitsAndBytesConfig(
-                load_in_4bit=True,
-                bnb_4bit_quant_type="nf4",
-                bnb_4bit_compute_dtype=compute_dtype,
-                bnb_4bit_use_double_quant=True,
-            )
+        if self.adapter_path and not Path(self.adapter_path).exists():
+            raise FileNotFoundError(f"LoRA adapter directory not found: {self.adapter_path}")
 
         print(
             f"Loading {model_id} on {torch.cuda.get_device_name(0)} "
             f"({vram_gb:.1f} GB VRAM, dtype={compute_dtype}, 4bit={self.load_in_4bit}, "
             f"chat_template={self.has_chat_template})..."
         )
-        base_model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
+        base_model = AutoModelForCausalLM.from_pretrained(
+            model_id, **model_load_kwargs(compute_dtype, token, self.load_in_4bit)
+        )
 
         if self.adapter_path:
             from peft import PeftModel
 
-            adapter_dir = Path(self.adapter_path)
-            if not adapter_dir.exists():
-                raise FileNotFoundError(f"LoRA adapter directory not found: {adapter_dir}")
-            print(f"Attaching LoRA adapter from {adapter_dir}...")
-            self.model = PeftModel.from_pretrained(base_model, str(adapter_dir))
+            print(f"Attaching LoRA adapter from {self.adapter_path}...")
+            self.model = PeftModel.from_pretrained(base_model, self.adapter_path)
             self.has_adapter = True
         else:
             self.model = base_model
@@ -127,8 +108,7 @@ class HFClient:
                 add_generation_prompt=True,
             )
         bos = getattr(self.tokenizer, "bos_token", None) or ""
-        prompt_text, _ = format_base_model_pair(user_content, "", bos_token=bos, eos_token="")
-        return prompt_text
+        return format_base_prompt(user_content, bos_token=bos)
 
     def generate_samples(
         self,
@@ -167,21 +147,17 @@ class HFClient:
             else nullcontext()
         )
 
-        start = time.time()
+        start = time.perf_counter()
         with torch.inference_mode(), ctx:
             outputs = self.model.generate(**inputs, **gen_kwargs)
-        elapsed = time.time() - start
+        elapsed = time.perf_counter() - start
 
         codes: list[str] = []
-        gen_token_counts: list[int] = []
-        stop_reasons: list[str] = []
-
-        for seq in outputs:
-            gen_ids = seq[prompt_len:]
-            n_toks = int(gen_ids.shape[0])
-            gen_token_counts.append(n_toks)
-            ended_with_eos = n_toks > 0 and int(gen_ids[-1].item()) in self.eos_token_ids
-            stop_reasons.append("eos" if ended_with_eos else "length")
+        # Transfer the batch once, including the first sequence's stop token.
+        generated = outputs[:, prompt_len:].tolist()
+        first = generated[0] if generated else []
+        stop_reason = "eos" if first and first[-1] in self.eos_token_ids else "length"
+        for gen_ids in generated:
             raw_text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
             # Base-model prompt opened ```python\n, so truncate at the closing ``` fence cleanly.
             if not self.has_chat_template and "```" in raw_text:
@@ -192,8 +168,8 @@ class HFClient:
 
         meta = {
             "prompt_tokens": prompt_len,
-            "generated_tokens": int(sum(gen_token_counts) / max(len(gen_token_counts), 1)),
-            "stop_reason": stop_reasons[0] if stop_reasons else None,
+            "generated_tokens": len(first),
+            "stop_reason": stop_reason if generated else None,
             "prompt_hash": prompt_template_hash(),
             "use_adapter": bool(self.has_adapter and use_adapter),
             "load_in_4bit": self.load_in_4bit,

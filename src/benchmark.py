@@ -5,21 +5,15 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
-
-try:
-    from tqdm import tqdm
-except ImportError:
-    def tqdm(iterable, **kwargs):
-        return iterable
 
 import config
-from src.dataset import Problem, load_benchmark_split
+from src.dataset import Problem, load_benchmark_split, tqdm
 from src.executor import execute_code
-from src.ollama_client import OllamaClient, ensure_models_available, prompt_template_hash
+from src.generation import prompt_template_hash
+from src.ollama_client import OllamaClient, ensure_models_available
 
 
 @dataclass
@@ -35,16 +29,16 @@ class BenchmarkResult:
     passed_tests: int
     api_time: float
     execution_time: float
-    error: Optional[str] = None
-    error_type: Optional[str] = None
+    error: str | None = None
+    error_type: str | None = None
     infra_error: bool = False
-    stop_reason: Optional[str] = None
-    generated_tokens: Optional[int] = None
+    stop_reason: str | None = None
+    generated_tokens: int | None = None
     num_samples: int = 1
     samples_passed: int = 0
-    question_id: Optional[int] = None
-    estimated_date: Optional[str] = None
-    generated_code: Optional[str] = None
+    question_id: int | None = None
+    estimated_date: str | None = None
+    generated_code: str | None = None
 
 
 def unbiased_pass_at_k(n: int, c: int, k: int) -> float:
@@ -61,21 +55,21 @@ def _safe_slug(name: str) -> str:
 
 
 def run_benchmark(
-    num_problems: Optional[int] = None,
-    models: Optional[list[str]] = None,
+    num_problems: int | None = None,
+    models: list[str] | None = None,
     output_dir: Path = Path("results"),
     save_code: bool = True,
     backend: str = "ollama",
     split: str = "legacy",
-    problem_set_path: Optional[Path] = None,
-    adapter_path: Optional[str] = None,
+    problem_set_path: Path | None = None,
+    adapter_path: str | None = None,
     compare_base: bool = False,
-    load_in_4bit: Optional[bool] = None,
+    load_in_4bit: bool | None = None,
     plan_mode: bool = False,
     num_samples: int = 1,
     temperature: float = 0.0,
     max_new_tokens: int = 2048,
-    hf_token: Optional[str] = None,
+    hf_token: str | None = None,
 ) -> tuple[list[BenchmarkResult], Path]:
     """
     Run the benchmark on a frozen split (`legacy`, `dev`, or `test`) using either
@@ -86,10 +80,6 @@ def run_benchmark(
     if models is None:
         models = list(config.MODELS.values())
 
-    print("=" * 60)
-    print("Question Gauntlet Benchmark")
-    print("=" * 60)
-
     problems = load_benchmark_split(
         split=split,
         problem_set_path=problem_set_path,
@@ -98,7 +88,8 @@ def run_benchmark(
     print(f"Loaded {len(problems)} problems for split='{split}'")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    started = datetime.now()
+    timestamp = started.strftime("%Y%m%d_%H%M%S")
     p_hash = prompt_template_hash()
 
     run_specs: list[tuple[str, object, bool]] = []
@@ -113,13 +104,10 @@ def run_benchmark(
             token=hf_token,
             plan_mode=plan_mode,
         )
-        if adapter_path and compare_base:
+        if not adapter_path or compare_base:
             run_specs.append((f"{base_model_id} [base]", client, False))
+        if adapter_path:
             run_specs.append((f"{base_model_id} [adapter:{Path(adapter_path).name}]", client, True))
-        elif adapter_path:
-            run_specs.append((f"{base_model_id} [adapter:{Path(adapter_path).name}]", client, True))
-        else:
-            run_specs.append((f"{base_model_id} [base]", client, False))
     elif backend == "ollama":
         client = OllamaClient()
         ensure_models_available(models, client)
@@ -132,7 +120,7 @@ def run_benchmark(
     run_file = output_dir / f"run_{primary_label}_{split}_k{num_samples}_{p_hash}_{timestamp}.json"
 
     metadata = {
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": started.isoformat(),
         "backend": backend,
         "split": split,
         "problem_set": str(problem_set_path) if problem_set_path else ("results/problem_set.json" if split == "legacy" else split),
@@ -149,21 +137,32 @@ def run_benchmark(
     results: list[BenchmarkResult] = []
     print(f"Running {len(run_specs)} model configuration(s) -> {run_file}")
 
-    for problem in tqdm(problems, desc=f"Benchmark ({split})"):
-        for model_label, client_obj, use_adapter in run_specs:
-            result = benchmark_single(
-                client=client_obj,
-                problem=problem,
-                model_label=model_label,
-                backend=backend,
-                use_adapter=use_adapter,
-                save_code=save_code,
-                num_samples=num_samples,
-                temperature=temperature,
-                max_new_tokens=max_new_tokens,
-            )
-            results.append(result)
-            _save_results(results, run_file, metadata)
+    if not problems:
+        return results, run_file
+
+    with run_file.open("w", encoding="utf-8") as output:
+        output.write(json.dumps(metadata)[:-1] + ',\n  "results": [')
+        for problem in tqdm(problems, desc=f"Benchmark ({split})"):
+            for model_label, client_obj, use_adapter in run_specs:
+                result = benchmark_single(
+                    client=client_obj,
+                    problem=problem,
+                    model_label=model_label,
+                    backend=backend,
+                    use_adapter=use_adapter,
+                    save_code=save_code,
+                    num_samples=num_samples,
+                    temperature=temperature,
+                    max_new_tokens=max_new_tokens,
+                )
+                results.append(result)
+                # Replace only the closing JSON suffix so every completed row is readable.
+                if len(results) > 1:
+                    output.write(",")
+                output.write("\n    " + json.dumps(vars(result)))
+                end = output.tell()
+                output.write(f'\n  ],\n  "total_results": {len(results)}\n}}\n')
+                output.seek(end)
 
     print(f"Benchmark complete. Saved results to {run_file}")
     return results, run_file
@@ -180,7 +179,15 @@ def benchmark_single(
     temperature: float = 0.0,
     max_new_tokens: int = 2048,
 ) -> BenchmarkResult:
-    """Benchmark a single problem with one model configuration."""
+    identity = {
+        "problem_id": problem.id,
+        "problem_title": problem.title,
+        "difficulty": problem.difficulty,
+        "model": model_label,
+        "num_samples": num_samples,
+        "question_id": problem.question_id,
+        "estimated_date": problem.estimated_date,
+    }
     try:
         if backend == "hf":
             samples, api_time, meta = client.generate_samples(
@@ -195,7 +202,6 @@ def benchmark_single(
         else:
             samples = []
             api_time = 0.0
-            meta = {}
             for _ in range(num_samples):
                 code, dt = client.generate_solution(
                     problem_description=problem.description,
@@ -207,14 +213,11 @@ def benchmark_single(
                 )
                 samples.append(code)
                 api_time += dt
-                meta = getattr(client, "last_meta", {})
+            meta = getattr(client, "last_meta", {}) if samples else {}
 
         if not any(s.strip() for s in samples):
             return BenchmarkResult(
-                problem_id=problem.id,
-                problem_title=problem.title,
-                difficulty=problem.difficulty,
-                model=model_label,
+                **identity,
                 passed=False,
                 total_tests=len(problem.test_cases) or 1,
                 passed_tests=0,
@@ -224,10 +227,6 @@ def benchmark_single(
                 error_type="no_code",
                 stop_reason=meta.get("stop_reason"),
                 generated_tokens=meta.get("generated_tokens"),
-                num_samples=num_samples,
-                samples_passed=0,
-                question_id=problem.question_id,
-                estimated_date=problem.estimated_date,
                 generated_code="" if save_code else None,
             )
 
@@ -246,21 +245,14 @@ def benchmark_single(
                 entry_point=problem.entry_point,
             )
             total_exec_time += exec_res.execution_time
-            if exec_res.passed:
-                samples_passed += 1
-                if best_exec is None or not best_exec.passed:
-                    best_exec = exec_res
-                    best_code = code
-            elif best_exec is None:
+            samples_passed += exec_res.passed
+            if best_exec is None or (exec_res.passed and not best_exec.passed):
                 best_exec = exec_res
                 best_code = code
 
         assert best_exec is not None
         return BenchmarkResult(
-            problem_id=problem.id,
-            problem_title=problem.title,
-            difficulty=problem.difficulty,
-            model=model_label,
+            **identity,
             passed=samples_passed > 0,
             total_tests=best_exec.total_tests,
             passed_tests=best_exec.passed_tests,
@@ -268,22 +260,15 @@ def benchmark_single(
             execution_time=total_exec_time,
             error=None if samples_passed > 0 else best_exec.error,
             error_type=None if samples_passed > 0 else best_exec.error_type,
-            infra_error=False,
             stop_reason=meta.get("stop_reason"),
             generated_tokens=meta.get("generated_tokens"),
-            num_samples=num_samples,
             samples_passed=samples_passed,
-            question_id=problem.question_id,
-            estimated_date=problem.estimated_date,
             generated_code=best_code if save_code else None,
         )
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - record backend failures and continue the run
         return BenchmarkResult(
-            problem_id=problem.id,
-            problem_title=problem.title,
-            difficulty=problem.difficulty,
-            model=model_label,
+            **identity,
             passed=False,
             total_tests=len(problem.test_cases) or 1,
             passed_tests=0,
@@ -292,19 +277,4 @@ def benchmark_single(
             error=str(e)[:500],
             error_type="infra_error",
             infra_error=True,
-            num_samples=num_samples,
-            samples_passed=0,
-            question_id=problem.question_id,
-            estimated_date=problem.estimated_date,
         )
-
-
-def _save_results(results: list[BenchmarkResult], path: Path, metadata: dict):
-    """Save benchmark results and metadata to JSON."""
-    payload = {
-        **metadata,
-        "total_results": len(results),
-        "results": [asdict(r) for r in results],
-    }
-    with open(path, "w") as f:
-        json.dump(payload, f, indent=2)

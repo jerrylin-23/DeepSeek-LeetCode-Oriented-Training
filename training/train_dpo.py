@@ -1,51 +1,41 @@
 #!/usr/bin/env python3
-"""
-Stage 2 Post-Training:
-1. `--mode build-pairs`: Sample K=8 solutions per pre-2024 training problem from the
-   SFT (or base) model, execute official unit tests, prioritize Medium/Hard frontier
-   problems (1..6 passes out of 8), and write BOTH:
-   - `rft_verified.jsonl`: up to 2 distinct passing solutions per problem (for verified RFT SFT)
-   - `dpo_pairs.jsonl`: (prompt, chosen=pass, rejected=runnable wrong answer) pairs for DPO
-2. `--mode train-dpo`: Merge the SFT adapter into the base model FIRST (so TRL uses the
-   SFT model as the reference policy, not the raw base model), attach a fresh LoRA, and
-   run RPO-regularized DPO (`beta=0.1`, `rpo_alpha=1.0`, `lr=5e-6`).
-"""
+"""Build verified preference pairs and train DPO against the merged SFT reference."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import random
+import sys
 from pathlib import Path
-from typing import Optional
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 def build_pairs(args: argparse.Namespace) -> None:
-    from tqdm import tqdm
-    from src.dataset import load_leetcode_dataset
+    from src.dataset import load_leetcode_dataset, tqdm
     from src.executor import execute_code
+    from src.generation import build_leetcode_prompt
     from src.hf_client import HFClient
-    from src.ollama_client import build_leetcode_prompt
 
     all_problems = load_leetcode_dataset(split="train")
     excluded: set[str] = set()
     if args.benchmark_ids and args.benchmark_ids.exists():
         excluded = set(json.loads(args.benchmark_ids.read_text()))
 
-    # Strictly pre-2024 train problems excluding legacy Question Gauntlet IDs.
+    allowed = {d.lower() for d in args.difficulties or ()}
     candidates = [
         p for p in all_problems
         if p.estimated_date
         and p.estimated_date < "2024-01-01"
         and p.id not in excluded
         and p.has_official_tests()
+        and (not allowed or p.difficulty.lower() in allowed)
     ]
-    if args.difficulties:
-        allowed = {d.lower() for d in args.difficulties}
-        candidates = [p for p in candidates if p.difficulty.lower() in allowed]
 
+    del all_problems
     rng = random.Random(args.seed)
     rng.shuffle(candidates)
     if args.max_problems:
@@ -83,16 +73,13 @@ def build_pairs(args: argparse.Namespace) -> None:
         passing: list[str] = []
         wrong_answer: list[str] = []
         other_fail: list[str] = []
-        seen_hashes: set[str] = set()
+        seen_codes: set[str] = set()
 
         for code in samples:
             cleaned = code.strip()
-            if len(cleaned) < 20:
+            if len(cleaned) < 20 or cleaned in seen_codes:
                 continue
-            digest = hashlib.sha256(cleaned.encode()).hexdigest()
-            if digest in seen_hashes:
-                continue
-            seen_hashes.add(digest)
+            seen_codes.add(cleaned)
 
             res = execute_code(
                 code=cleaned,
@@ -109,9 +96,11 @@ def build_pairs(args: argparse.Namespace) -> None:
                 wrong_answer.append(cleaned)
             else:
                 other_fail.append(cleaned)
+            # Only the first two passes and first two runnable wrong answers can be used.
+            if len(passing) >= 2 and len(wrong_answer) >= 2:
+                break
 
-        n_pass = len(passing)
-        if n_pass == 0:
+        if not passing:
             stats["all_fail"] += 1
             continue
         if not wrong_answer and not other_fail:
@@ -134,39 +123,42 @@ def build_pairs(args: argparse.Namespace) -> None:
                 "frontier": bool(wrong_answer or other_fail),
             })
 
-        # Prefer runnable wrong-answer failures (logic/off-by-one/wrong-pattern errors).
-        rejected_pool = wrong_answer + other_fail
-        if rejected_pool:
-            for chosen_sol, rejected_sol in zip(passing[:2], rejected_pool[:2]):
-                dpo_rows.append({
-                    "prompt": [{"role": "user", "content": prompt}],
-                    "chosen": [{"role": "assistant", "content": f"```python\n{chosen_sol}\n```"}],
-                    "rejected": [{"role": "assistant", "content": f"```python\n{rejected_sol}\n```"}],
-                    "problem_id": problem.id,
-                    "difficulty": problem.difficulty.upper(),
-                    "rejected_is_wrong_answer": rejected_sol in wrong_answer,
-                })
+        for chosen_sol, rejected_sol in zip(passing[:2], wrong_answer + other_fail):
+            dpo_rows.append({
+                "prompt": [{"role": "user", "content": prompt}],
+                "chosen": [{"role": "assistant", "content": f"```python\n{chosen_sol}\n```"}],
+                "rejected": [{"role": "assistant", "content": f"```python\n{rejected_sol}\n```"}],
+                "problem_id": problem.id,
+                "difficulty": problem.difficulty.upper(),
+                "rejected_is_wrong_answer": rejected_sol in wrong_answer,
+            })
 
-    with rft_path.open("w") as f:
-        for row in rft_rows:
-            f.write(json.dumps(row) + "\n")
-    with dpo_path.open("w") as f:
-        for row in dpo_rows:
-            f.write(json.dumps(row) + "\n")
+    for path, rows in ((rft_path, rft_rows), (dpo_path, dpo_rows)):
+        with path.open("w") as f:
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
 
     summary = {**stats, "rft_rows": len(rft_rows), "dpo_pairs": len(dpo_rows)}
-    (args.output_dir / "pair_generation_summary.json").write_text(json.dumps(summary, indent=2))
-    print(json.dumps(summary, indent=2))
+    summary_json = json.dumps(summary, indent=2)
+    (args.output_dir / "pair_generation_summary.json").write_text(summary_json)
+    print(summary_json)
 
 
 def train_dpo(args: argparse.Namespace) -> None:
     import torch
     from datasets import Dataset
-    from peft import LoraConfig, PeftModel, prepare_model_for_kbit_training
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+    from peft import LoraConfig, prepare_model_for_kbit_training
+    from transformers import AutoModelForCausalLM, AutoTokenizer
     from trl import DPOConfig, DPOTrainer
 
-    from training.train_sft import configure_tokenizer_pad_token, format_base_model_pair
+    from training.merge_adapter import merge_adapter
+    from training.train_sft import (
+        configure_tokenizer_pad_token,
+        format_base_answer,
+        format_base_prompt,
+        model_load_kwargs,
+        read_jsonl,
+    )
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required for DPO training.")
@@ -178,78 +170,54 @@ def train_dpo(args: argparse.Namespace) -> None:
     is_14b = "14b" in args.model.lower()
     load_in_4bit = True if args.load_in_4bit else (False if args.no_4bit else (vram_gb < 70 if is_14b else vram_gb < 35))
 
-    # IMPORTANT: Merge SFT adapter first so DPO uses the SFT model as the reference policy.
     base_source = args.merged_sft_model
     if not base_source:
         if not args.sft_adapter:
             raise ValueError("Provide either --merged-sft-model or --sft-adapter to merge before DPO.")
         merged_dir = args.output_dir / "merged_sft_reference"
         if not merged_dir.exists():
-            print(f"Merging SFT adapter {args.sft_adapter} into {args.model} on CPU before DPO...")
-            base = AutoModelForCausalLM.from_pretrained(
-                args.model,
-                torch_dtype=compute_dtype,
-                device_map="cpu",
-                low_cpu_mem_usage=True,
-                token=hf_token,
-                trust_remote_code=True,
-            )
-            merged = PeftModel.from_pretrained(base, args.sft_adapter).merge_and_unload()
-            merged_dir.mkdir(parents=True, exist_ok=True)
-            merged.save_pretrained(str(merged_dir), safe_serialization=True)
-            tok = AutoTokenizer.from_pretrained(args.sft_adapter, token=hf_token, trust_remote_code=True)
-            tok.save_pretrained(str(merged_dir))
-            del merged, base
+            merge_adapter(args.model, args.sft_adapter, merged_dir, compute_dtype, hf_token)
         base_source = str(merged_dir)
 
     tokenizer = AutoTokenizer.from_pretrained(base_source, token=hf_token, trust_remote_code=True)
     configure_tokenizer_pad_token(tokenizer)
     tokenizer.padding_side = "right"
 
-    model_kwargs = {
-        "torch_dtype": compute_dtype,
-        "device_map": "auto",
-        "token": hf_token,
-        "trust_remote_code": True,
-    }
-    if load_in_4bit:
-        model_kwargs["quantization_config"] = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=compute_dtype,
-            bnb_4bit_use_double_quant=True,
-        )
-
-    model = AutoModelForCausalLM.from_pretrained(base_source, **model_kwargs)
+    model = AutoModelForCausalLM.from_pretrained(
+        base_source, **model_load_kwargs(compute_dtype, hf_token, load_in_4bit)
+    )
     if load_in_4bit:
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
     else:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.config.use_cache = False
 
-    rows = [json.loads(line) for line in args.pairs_file.read_text().splitlines() if line.strip()]
-    if not rows:
-        raise RuntimeError(f"No DPO pairs found in {args.pairs_file}")
-
-    # For base models without a chat template (e.g. deepseek-coder-6.7b-base), flatten to exact strings.
-    if not getattr(tokenizer, "chat_template", None):
+    if getattr(tokenizer, "chat_template", None):
+        rows = list(read_jsonl(args.pairs_file))
+    else:
         bos = getattr(tokenizer, "bos_token", None) or ""
         eos = tokenizer.eos_token or ""
-        converted = []
-        for row in rows:
-            u = row["prompt"][0]["content"] if isinstance(row["prompt"], list) else str(row["prompt"])
-            c = row["chosen"][0]["content"] if isinstance(row["chosen"], list) else str(row["chosen"])
-            r = row["rejected"][0]["content"] if isinstance(row["rejected"], list) else str(row["rejected"])
-            p_str, c_str = format_base_model_pair(u, c, bos_token=bos, eos_token=eos)
-            _, r_str = format_base_model_pair(u, r, bos_token=bos, eos_token=eos)
-            converted.append({"prompt": p_str, "chosen": c_str, "rejected": r_str})
-        rows = converted
+
+        def content(value):
+            return value[0]["content"] if isinstance(value, list) else str(value)
+
+        rows = [
+            {
+                "prompt": format_base_prompt(content(row["prompt"]), bos),
+                "chosen": format_base_answer(content(row["chosen"]), eos),
+                "rejected": format_base_answer(content(row["rejected"]), eos),
+            }
+            for row in read_jsonl(args.pairs_file)
+        ]
+    if not rows:
+        raise RuntimeError(f"No DPO pairs found in {args.pairs_file}")
 
     rng = random.Random(args.seed)
     rng.shuffle(rows)
     val_n = min(200, max(10, len(rows) // 10))
     val_ds = Dataset.from_list(rows[:val_n])
     train_ds = Dataset.from_list(rows[val_n:])
+    del rows
 
     peft_config = LoraConfig(
         r=args.lora_r,

@@ -4,7 +4,6 @@ import json
 import random
 from collections import defaultdict
 from pathlib import Path
-from typing import Optional
 
 try:
     from tqdm import tqdm
@@ -31,20 +30,12 @@ class Problem:
         self.entry_point = data.get("entry_point", "")
         self.estimated_date = str(data.get("estimated_date") or "")
         self.tags = list(data.get("tags") or [])
-        self.test_cases = self._extract_test_cases(data)
+        self.test_cases = [
+            {"input": item.get("input", ""), "expected": item.get("output", "")}
+            for item in data.get("input_output") or ()
+            if isinstance(item, dict)
+        ]
         self.raw_data = data
-
-    def _extract_test_cases(self, data: dict) -> list:
-        """Extract legacy input_output test cases from the problem data."""
-        test_cases = []
-        if "input_output" in data and data["input_output"]:
-            for item in data["input_output"]:
-                if isinstance(item, dict):
-                    test_cases.append({
-                        "input": item.get("input", ""),
-                        "expected": item.get("output", ""),
-                    })
-        return test_cases
 
     def has_official_tests(self) -> bool:
         """Return True if official LeetCodeDataset check harness fields exist."""
@@ -54,10 +45,8 @@ class Problem:
         return f"Problem({self.id}: {self.title} [{self.difficulty}])"
 
 
-# ── Dataset Loading ──────────────────────────────────────────────────
-
 def load_leetcode_dataset(
-    cache_path: Optional[Path] = None,
+    cache_path: Path | None = None,
     split: str = "train",
 ) -> list[Problem]:
     """Load LeetCode problems from local cache or HuggingFace (`newfacade/LeetCodeDataset`)."""
@@ -93,9 +82,9 @@ def load_leetcode_dataset(
 
 def load_benchmark_split(
     split: str = "legacy",
-    problem_set_path: Optional[Path] = None,
+    problem_set_path: Path | None = None,
     data_dir: Path = Path("data"),
-    max_problems: Optional[int] = None,
+    max_problems: int | None = None,
 ) -> list[Problem]:
     """
     Load a clean, reproducible benchmark split:
@@ -141,24 +130,22 @@ def load_benchmark_split(
     return problems
 
 
-# ── Problem Selection ────────────────────────────────────────────────
-
 def select_problems(
     problems: list[Problem],
     num_problems: int = config.NUM_PROBLEMS,
     distribution: dict = config.DIFFICULTY_DISTRIBUTION,
-    topics: list = None,
-    problems_per_topic: int = None,
+    topics: list | None = None,
+    problems_per_topic: int | None = None,
     seed: int = 42,
 ) -> list[Problem]:
     """Select problems by topic (if configured) or by difficulty."""
     random.seed(seed)
 
     if topics is None:
-        topics = getattr(config, "TOPICS", None)
+        topics = config.TOPICS
 
     if problems_per_topic is None:
-        problems_per_topic = getattr(config, "PROBLEMS_PER_TOPIC", 10)
+        problems_per_topic = config.PROBLEMS_PER_TOPIC
 
     valid_problems = [p for p in problems if p.has_official_tests() or p.test_cases]
 
@@ -174,11 +161,12 @@ def _select_by_topic(
     max_problems: int,
 ) -> list[Problem]:
     """Select problems evenly distributed across topics."""
+    wanted = set(topics)
     by_topic = defaultdict(list)
 
     for p in problems:
         for tag in p.tags:
-            if tag in topics:
+            if tag in wanted:
                 by_topic[tag].append(p)
 
     selected = []
@@ -224,11 +212,3 @@ def _select_by_difficulty(
 
     random.shuffle(selected)
     return selected[:max_problems]
-
-
-if __name__ == "__main__":
-    problems = load_leetcode_dataset()
-    print(f"Loaded {len(problems)} problems")
-    selected = select_problems(problems, num_problems=10)
-    for p in selected:
-        print(f"  - {p} (official_tests={p.has_official_tests()})")

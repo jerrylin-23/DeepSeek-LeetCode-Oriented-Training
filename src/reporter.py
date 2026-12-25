@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+
+from src.benchmark import unbiased_pass_at_k
 
 try:
     from tabulate import tabulate
@@ -41,19 +41,21 @@ class ModelStats:
     error_counts: dict[str, int]
 
 
-def _unbiased_pass_at_k(n: int, c: int, k: int) -> float:
-    if n < k or k <= 0:
-        return 1.0 if c > 0 else 0.0
-    if n - c < k:
-        return 1.0
-    return 1.0 - math.comb(n - c, k) / math.comb(n, k)
-
-
 def load_results(path: Path) -> list[dict]:
     """Load results from JSON file."""
     with open(path, "r") as f:
         data = json.load(f)
     return data.get("results", [])
+
+
+def _average_time(rows: list[dict], key: str) -> float:
+    total = count = 0
+    for row in rows:
+        value = row.get(key, 0)
+        if value > 0:
+            total += value
+            count += 1
+    return total / count if count else 0.0
 
 
 def compute_stats(results: list[dict]) -> dict[str, ModelStats]:
@@ -64,51 +66,47 @@ def compute_stats(results: list[dict]) -> dict[str, ModelStats]:
 
     stats = {}
     for model, model_results in by_model.items():
-        passed = sum(1 for r in model_results if r["passed"])
-        infra_errors = sum(1 for r in model_results if r.get("infra_error"))
-        failed = len(model_results) - passed
-
+        passed = infra_errors = 0
         by_diff = defaultdict(lambda: {"passed": 0, "total": 0})
         error_counts: Counter = Counter()
+        max_n = max(int(r.get("num_samples", 1)) for r in model_results)
+        ks = [k for k in (1, 5, 10) if k <= max_n]
+        tokens = []
 
         for r in model_results:
+            infra_errors += bool(r.get("infra_error"))
+            if r.get("generated_tokens") is not None:
+                tokens.append(r["generated_tokens"])
             diff = r.get("difficulty", "Unknown")
             by_diff[diff]["total"] += 1
             if r["passed"]:
+                passed += 1
                 by_diff[diff]["passed"] += 1
             else:
                 etype = r.get("error_type") or ("infra_error" if r.get("infra_error") else "unknown")
                 error_counts[etype] += 1
 
-        max_n = max((int(r.get("num_samples", 1)) for r in model_results), default=1)
-        pass_at_k = {}
-        for k in [1, 5, 10]:
-            if k <= max_n:
-                vals = [
-                    _unbiased_pass_at_k(
-                        int(r.get("num_samples", 1)),
-                        int(r.get("samples_passed", int(r["passed"]))),
-                        k,
-                    )
-                    for r in model_results
-                ]
-                pass_at_k[k] = (sum(vals) / len(vals) * 100.0) if vals else 0.0
-
-        api_times = [r["api_time"] for r in model_results if r.get("api_time", 0) > 0]
-        exec_times = [r["execution_time"] for r in model_results if r.get("execution_time", 0) > 0]
-        tokens = sorted(r["generated_tokens"] for r in model_results if r.get("generated_tokens") is not None)
+        total = len(model_results)
+        pass_at_k = {
+            k: sum(
+                unbiased_pass_at_k(int(r.get("num_samples", 1)), int(r.get("samples_passed", r["passed"])), k)
+                for r in model_results
+            ) / total * 100.0
+            for k in ks
+        }
+        tokens.sort()
         median_toks = float(tokens[len(tokens) // 2]) if tokens else 0.0
 
         stats[model] = ModelStats(
             model=model,
-            total_problems=len(model_results),
+            total_problems=total,
             passed=passed,
-            failed=failed,
+            failed=total - passed,
             infra_errors=infra_errors,
-            pass_rate=(passed / len(model_results) * 100.0) if model_results else 0.0,
+            pass_rate=passed / total * 100.0,
             pass_at_k=pass_at_k,
-            avg_api_time=sum(api_times) / len(api_times) if api_times else 0.0,
-            avg_exec_time=sum(exec_times) / len(exec_times) if exec_times else 0.0,
+            avg_api_time=_average_time(model_results, "api_time"),
+            avg_exec_time=_average_time(model_results, "execution_time"),
             median_tokens=median_toks,
             by_difficulty=dict(by_diff),
             error_counts=dict(error_counts),
@@ -118,10 +116,13 @@ def compute_stats(results: list[dict]) -> dict[str, ModelStats]:
 
 def generate_report(
     results_path: Path,
-    output_path: Optional[Path] = None,
+    output_path: Path | None = None,
 ) -> str:
     """Generate a markdown report and companion summary JSON from benchmark results."""
-    results = load_results(results_path)
+    return render_report(load_results(results_path), results_path, output_path)
+
+
+def render_report(results: list[dict], results_path: Path, output_path: Path | None) -> str:
     stats = compute_stats(results)
 
     report_lines = [
@@ -175,8 +176,7 @@ def generate_report(
 
     if len(stats) >= 2:
         report_lines.append("## Paired Model Comparison\n")
-        models = list(stats.keys())
-        m1, m2 = models[0], models[1]
+        m1, m2 = list(stats)[:2]
         by_problem = defaultdict(dict)
         for r in results:
             by_problem[r["problem_id"]][r["model"]] = r["passed"]
@@ -210,16 +210,19 @@ def generate_report(
         report_lines.append("")
 
     report_lines.append("## Sample Failures\n")
-    for model in stats:
-        failed = [r for r in results if r["model"] == model and not r["passed"]]
-        if failed:
-            report_lines.append(f"### {model} ({len(failed)} failures)\n")
-            for r in failed[:15]:
+    failures = defaultdict(list)
+    for row in results:
+        if not row["passed"] and len(failures[row["model"]]) < 15:
+            failures[row["model"]].append(row)
+    for model, model_stats in stats.items():
+        if model_stats.failed:
+            report_lines.append(f"### {model} ({model_stats.failed} failures)\n")
+            for r in failures[model]:
                 etype = r.get("error_type") or "unknown"
                 error = (r.get("error") or "Wrong answer")[:100]
                 report_lines.append(f"- **{r['problem_title']}** [{r['difficulty']}] (`{etype}`): {error}")
-            if len(failed) > 15:
-                report_lines.append(f"- ... and {len(failed) - 15} more")
+            if model_stats.failed > 15:
+                report_lines.append(f"- ... and {model_stats.failed - 15} more")
             report_lines.append("")
 
     report = "\n".join(report_lines)

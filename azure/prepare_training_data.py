@@ -13,9 +13,16 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter, defaultdict
+from collections.abc import Iterable
+from itertools import islice
 from pathlib import Path
-from typing import Iterable, Optional
 
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.generation import build_leetcode_prompt, python_blocks
+
+ALGORITHM_SOURCES = ("taco_verified", "taco", "apps")
 
 DEFAULT_TACO_DIFFICULTY_WEIGHTS = {
     "EASY": 0.20,
@@ -120,7 +127,7 @@ def normalize_text(value: str) -> str:
     value = value.lower()
     value = re.sub(r"https?://\S+", " ", value)
     value = re.sub(r"[^a-z0-9]+", " ", value)
-    return " ".join(value.split())
+    return value.strip()
 
 
 def slugify(value: str) -> str:
@@ -128,7 +135,10 @@ def slugify(value: str) -> str:
 
 
 def shingles(value: str, size: int = 5) -> set[tuple[str, ...]]:
-    tokens = normalize_text(value).split()
+    return _token_shingles(normalize_text(value).split(), size)
+
+
+def _token_shingles(tokens: list[str], size: int = 5) -> set[tuple[str, ...]]:
     if len(tokens) < size:
         return {tuple(tokens)} if tokens else set()
     return {tuple(tokens[i : i + size]) for i in range(len(tokens) - size + 1)}
@@ -137,7 +147,8 @@ def shingles(value: str, size: int = 5) -> set[tuple[str, ...]]:
 def jaccard(left: set, right: set) -> float:
     if not left or not right:
         return 0.0
-    return len(left & right) / len(left | right)
+    overlap = len(left & right)
+    return overlap / (len(left) + len(right) - overlap)
 
 
 def containment(left: set, right: set) -> float:
@@ -147,42 +158,50 @@ def containment(left: set, right: set) -> float:
     return len(left & right) / min(len(left), len(right))
 
 
+class BenchmarkIndex:
+    """Count exact overlaps only for protected statements sharing a shingle."""
+
+    def __init__(self, statements: list[set]):
+        self.sizes = [len(statement) for statement in statements]
+        self.postings = defaultdict(list)
+        for index, statement in enumerate(statements):
+            for shingle in statement:
+                self.postings[shingle].append(index)
+
+    def matches(self, candidate: set, similarity: float, containment_limit: float) -> bool:
+        if similarity <= 0 or containment_limit <= 0:
+            return bool(self.sizes)
+        overlaps = Counter(
+            index for shingle in candidate for index in self.postings.get(shingle, ())
+        )
+        size = len(candidate)
+        for index, overlap in overlaps.items():
+            other = self.sizes[index]
+            if (overlap / (size + other - overlap) >= similarity
+                    or overlap / min(size, other) >= containment_limit):
+                return True
+        return False
+
+
 def parse_jsonish(value, fallback):
     if isinstance(value, type(fallback)):
         return value
-    if not value:
+    if not isinstance(value, str) or not value:
         return fallback
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-            return parsed if isinstance(parsed, type(fallback)) else fallback
-        except (TypeError, json.JSONDecodeError, ValueError):
-            return fallback
-    return fallback
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return fallback
+    return parsed if isinstance(parsed, type(fallback)) else fallback
 
 
 def candidate_solutions(value) -> list[str]:
-    """
-    Safely unwrap solutions from either a list of strings OR a JSON-encoded list string.
-
-    Fixes the P0 defect where raw TACO/APPS `solutions` JSON strings were previously
-    returned verbatim as training targets.
-    """
-    if value is None:
-        return []
+    """TACO and APPS can store solutions as a JSON-encoded list."""
     if isinstance(value, str):
         stripped = value.strip()
-        if not stripped:
-            return []
-        parsed = None
-        if stripped.startswith("["):
-            try:
-                parsed = json.loads(stripped)
-            except (TypeError, ValueError):
-                parsed = None
-        items = parsed if isinstance(parsed, list) else [stripped]
+        items = parse_jsonish(stripped, [stripped]) if stripped.startswith("[") else [stripped]
     elif isinstance(value, (list, tuple)):
-        items = list(value)
+        items = value
     else:
         return []
 
@@ -198,25 +217,16 @@ def candidate_solutions(value) -> list[str]:
 
 
 def extract_fenced_python(text: str) -> str:
-    """Extract Python code if wrapped in markdown fences; otherwise return text as-is."""
-    if not text:
-        return ""
-    blocks = [
-        m.strip()
-        for m in re.findall(r"```(?:python|py)?\s*\n?(.*?)```", text, re.DOTALL | re.IGNORECASE)
-        if m.strip()
-    ]
-    if blocks:
-        return max(blocks, key=len)
-    return text.strip()
+    text = text or ""
+    return max(python_blocks(text), key=len, default=text.strip())
 
 
-def normalize_and_validate_python(raw_code: str) -> Optional[str]:
+def normalize_and_validate_python(raw_code: str) -> str | None:
     """
     Clean markdown fences, convert tabs to 4 spaces with AST-equivalence check,
     verify valid Python 3 syntax, and reject bare JSON/constant literals.
     """
-    code = extract_fenced_python(raw_code).strip()
+    code = extract_fenced_python(raw_code)
     if len(code) < 20:
         return None
 
@@ -233,7 +243,6 @@ def normalize_and_validate_python(raw_code: str) -> Optional[str]:
         if isinstance(expr_val, (ast.List, ast.Dict, ast.Tuple, ast.Constant)):
             return None
 
-    # Convert tabs to 4 spaces and confirm AST equivalence.
     if "\t" in code:
         detabbed = code.replace("\t", "    ")
         try:
@@ -272,35 +281,28 @@ def verify_stdin_solution(code: str, io_data: dict, max_tests: int = 4, timeout:
     if not inputs or not outputs or io_data.get("fn_name"):
         return True  # Cannot stdin-verify without stdin/stdout pairs.
 
-    pairs = list(zip(inputs, outputs))[:max_tests]
-    temp_path = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write(code)
-            temp_path = f.name
-
-        for inp, expected in pairs:
-            inp_str = inp if isinstance(inp, str) else "\n".join(map(str, inp))
-            exp_str = expected if isinstance(expected, str) else "\n".join(map(str, expected))
-            res = subprocess.run(
-                [sys.executable, temp_path],
-                input=inp_str,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            if res.returncode != 0:
-                return False
-            actual_lines = [line.strip() for line in res.stdout.strip().splitlines()]
-            expected_lines = [line.strip() for line in exp_str.strip().splitlines()]
-            if actual_lines != expected_lines:
-                return False
+        # Keep stdin available for the test input, and reuse one script across all cases.
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "solution.py"
+            script.write_text(code, encoding="utf-8")
+            for inp, expected in islice(zip(inputs, outputs), max_tests):
+                inp_str = inp if isinstance(inp, str) else "\n".join(map(str, inp))
+                exp_str = expected if isinstance(expected, str) else "\n".join(map(str, expected))
+                res = subprocess.run(
+                    [sys.executable, script], input=inp_str,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, timeout=timeout, check=False,
+                )
+                if res.returncode != 0:
+                    return False
+                actual_lines = [line.strip() for line in res.stdout.strip().splitlines()]
+                expected_lines = [line.strip() for line in exp_str.strip().splitlines()]
+                if actual_lines != expected_lines:
+                    return False
         return True
-    except Exception:
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
         return False
-    finally:
-        if temp_path:
-            Path(temp_path).unlink(missing_ok=True)
 
 
 def build_interface_prompt(
@@ -311,20 +313,14 @@ def build_interface_prompt(
 ) -> str:
     """Build an explicit interface prompt consistent across all sources and evaluation."""
     if starter:
-        return (
-            "Complete the starter code in Python. Keep all class names, method names, "
-            "and parameter names unchanged. Output only one ```python code block with "
-            "the complete solution and no explanation.\n\n"
-            f"Problem:\n{question}\n\n"
-            f"Starter code:\n```python\n{starter}\n```"
-        )
+        return build_leetcode_prompt(question, starter)
     if fn_name:
         return (
             f"Write the Python function `{fn_name}` to solve this problem. "
             "Output only one ```python code block with the complete solution and no explanation.\n\n"
             f"Problem:\n{question}"
         )
-    if source in ("taco_verified", "taco", "apps"):
+    if source in ALGORITHM_SOURCES:
         return (
             "Solve this programming problem in Python. Read from standard input and "
             "write to standard output. Output only one ```python code block with "
@@ -372,23 +368,22 @@ def format_examples_for_row(
 
     starter = str(row.get("starter_code") or "").strip()
     io_data = parse_jsonish(row.get("input_output"), {})
-    fn_name = str(io_data.get("fn_name") or "").strip() if isinstance(io_data, dict) else ""
+    fn_name = str(io_data.get("fn_name") or "").strip()
 
     valid_codes: list[str] = []
-    seen_code_hashes: set[str] = set()
+    seen_codes: set[str] = set()
     for raw_sol in raw_solutions:
         code = normalize_and_validate_python(raw_sol)
         if not code:
             continue
         if source == "oss_instruct" and len(code) < min_oss_code_chars:
             continue
-        code_hash = hashlib.sha256(code.encode()).hexdigest()
-        if code_hash in seen_code_hashes:
+        if code in seen_codes:
             continue
-        if verify_execution and source in ("taco", "apps", "taco_verified") and isinstance(io_data, dict):
-            if not verify_stdin_solution(code, io_data, timeout=exec_timeout):
-                continue
-        seen_code_hashes.add(code_hash)
+        if (verify_execution and source in ALGORITHM_SOURCES
+                and not verify_stdin_solution(code, io_data, timeout=exec_timeout)):
+            continue
+        seen_codes.add(code)
         valid_codes.append(code)
         if len(valid_codes) >= max_solutions:
             break
@@ -398,7 +393,7 @@ def format_examples_for_row(
 
     user_prompt = build_interface_prompt(question, source=source, starter=starter, fn_name=fn_name)
     difficulty = normalize_difficulty(str(row.get("difficulty") or ""), source=source)
-    interface = "starter_code" if starter else ("function" if fn_name else ("stdin_stdout" if source in ("taco_verified", "taco", "apps") else "general"))
+    interface = "starter_code" if starter else ("function" if fn_name else ("stdin_stdout" if source in ALGORITHM_SOURCES else "general"))
 
     examples = []
     for code in valid_codes:
@@ -439,7 +434,7 @@ def load_benchmark(
     if problems_path and problems_path.exists():
         raw_train = json.loads(problems_path.read_text())
     else:
-        raw_train = list(load_dataset("newfacade/LeetCodeDataset", split="train"))
+        raw_train = load_dataset("newfacade/LeetCodeDataset", split="train")
 
     benchmark_shingles: list[set] = []
     protected_counts = {
@@ -449,6 +444,13 @@ def load_benchmark(
         "bigcodebench_hard": 0,
         "bigcodebench_full": 0,
     }
+
+    def protect(task_id: str, statement: str) -> None:
+        if task_id:
+            benchmark_ids.add(task_id)
+        if statement:
+            benchmark_ids.add(slugify(statement[:200]))
+            benchmark_shingles.append(shingles(statement))
 
     for problem in raw_train:
         task_id = slugify(str(problem.get("task_id", problem.get("question_id", ""))))
@@ -460,11 +462,7 @@ def load_benchmark(
         if not (is_qg or is_dev):
             continue
 
-        if task_id:
-            benchmark_ids.add(task_id)
-        if statement:
-            benchmark_ids.add(slugify(statement[:200]))
-            benchmark_shingles.append(shingles(statement))
+        protect(task_id, statement)
         if is_qg:
             protected_counts["question_gauntlet"] += 1
         elif is_dev:
@@ -481,11 +479,8 @@ def load_benchmark(
         for problem in raw_test:
             task_id = slugify(str(problem.get("task_id", problem.get("question_id", ""))))
             statement = str(problem.get("problem_description") or "")
-            if task_id:
-                benchmark_ids.add(task_id)
+            protect(task_id, statement)
             if statement:
-                benchmark_ids.add(slugify(statement[:200]))
-                benchmark_shingles.append(shingles(statement))
                 protected_counts["leetcode_test"] += 1
         if protected_counts["leetcode_test"] < 200:
             raise RuntimeError(
@@ -493,22 +488,20 @@ def load_benchmark(
                 f"loaded {protected_counts['leetcode_test']}."
             )
 
-    if protect_bigcodebench_hard:
-        bcb_hard = load_dataset("bigcode/bigcodebench-hard", split="v0.1.4")
-        for problem in bcb_hard:
+    def protect_bigcodebench(repo: str, *, hard: bool) -> int:
+        count = 0
+        for problem in load_dataset(repo, split="v0.1.4"):
             task_id = str(problem.get("task_id") or problem.get("_id") or "")
-            statement = str(
-                problem.get("instruct_prompt")
-                or problem.get("complete_prompt")
-                or problem.get("question")
-                or ""
-            )
-            if task_id:
-                benchmark_ids.add(slugify(task_id))
+            statement = problem.get("instruct_prompt") or problem.get("complete_prompt")
+            if hard and not statement:
+                statement = problem.get("question")
+            protect(slugify(task_id), str(statement or ""))
             if statement:
-                benchmark_ids.add(slugify(statement[:200]))
-                benchmark_shingles.append(shingles(statement))
-                protected_counts["bigcodebench_hard"] += 1
+                count += 1
+        return count
+
+    if protect_bigcodebench_hard:
+        protected_counts["bigcodebench_hard"] = protect_bigcodebench("bigcode/bigcodebench-hard", hard=True)
         if protected_counts["bigcodebench_hard"] != 148:
             raise RuntimeError(
                 f"Contamination guard failed: expected 148 BigCodeBench-Hard tasks, "
@@ -516,20 +509,7 @@ def load_benchmark(
             )
 
     if protect_bigcodebench_full:
-        bcb_full = load_dataset("bigcode/bigcodebench", split="v0.1.4")
-        for problem in bcb_full:
-            task_id = str(problem.get("task_id") or problem.get("_id") or "")
-            statement = str(
-                problem.get("instruct_prompt")
-                or problem.get("complete_prompt")
-                or ""
-            )
-            if task_id:
-                benchmark_ids.add(slugify(task_id))
-            if statement:
-                benchmark_ids.add(slugify(statement[:200]))
-                benchmark_shingles.append(shingles(statement))
-                protected_counts["bigcodebench_full"] += 1
+        protected_counts["bigcodebench_full"] = protect_bigcodebench("bigcode/bigcodebench", hard=False)
         if protected_counts["bigcodebench_full"] < 1000:
             raise RuntimeError(
                 f"Contamination guard failed: expected >= 1000 BigCodeBench full tasks, "
@@ -594,13 +574,12 @@ def sample_stratified_by_difficulty(
     used_counts: dict[str, int] = defaultdict(int)
 
     for diff, w in weights.items():
-        quota = int(round(limit * (w / total_w)))
+        quota = round(limit * (w / total_w))
         avail = by_diff.get(diff, [])
         take = min(quota, len(avail))
         selected.extend(avail[:take])
         used_counts[diff] = take
 
-    # Backfill any shortfall prioritizing Medium & Medium-Hard first.
     backfill_order = ["MEDIUM", "MEDIUM_HARD", "HARD", "EASY", "UNKNOWN", "GENERAL"]
     for diff in backfill_order:
         if len(selected) >= limit:
@@ -639,7 +618,6 @@ def stratified_train_val_split(
         val.extend(items[:g_val])
         train.extend(items[g_val:])
 
-    # Adjust exact validation size if rounding slightly overshot or undershot.
     rng.shuffle(val)
     rng.shuffle(train)
     if len(val) > val_target:
@@ -685,24 +663,23 @@ def main() -> None:
         protect_leetcode_dev=args.protect_leetcode_dev,
     )
 
-    accepted: list[dict] = []
+    benchmark_index = BenchmarkIndex(benchmark_shingles)
+    del benchmark_shingles
+    by_source: dict[str, list[dict]] = defaultdict(list)
     seen_hashes: set[str] = set()
-    rejection_counts: dict[str, int] = {}
-
-    def reject(reason: str) -> None:
-        rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
+    rejection_counts = Counter()
 
     for row in load_sources(args.sources):
         src_name = str(row.get("_dataset_source") or "unknown")
         origin = str(row.get("source") or "").lower()
         url = str(row.get("url") or "").lower()
 
-        if src_name in ("taco", "taco_verified", "apps"):
+        if src_name in ALGORITHM_SOURCES:
             if not args.allow_taco_leetcode and ("leetcode" in url or "leetcode" in origin):
-                reject("leetcode_source")
+                rejection_counts["leetcode_source"] += 1
                 continue
             if args.skip_gfg and src_name == "taco" and ("geeksforgeeks" in origin or "geeksforgeeks" in url):
-                reject("geeksforgeeks_stdin_mismatch")
+                rejection_counts["geeksforgeeks_stdin_mismatch"] += 1
                 continue
 
         examples = format_examples_for_row(
@@ -713,14 +690,14 @@ def main() -> None:
             exec_timeout=args.exec_timeout,
         )
         if not examples:
-            reject("invalid_or_missing_code")
+            rejection_counts["invalid_or_missing_code"] += 1
             continue
 
         question = examples[0]["question"]
         normalized = normalize_text(question)
         digest = hashlib.sha256(normalized.encode()).hexdigest()
         if digest in seen_hashes:
-            reject("duplicate")
+            rejection_counts["duplicate"] += 1
             continue
 
         candidate_ids = {
@@ -730,33 +707,25 @@ def main() -> None:
             slugify(question[:200]),
         }
         if any(item and item in benchmark_ids for item in candidate_ids):
-            reject("benchmark_id_match")
+            rejection_counts["benchmark_id_match"] += 1
             continue
 
-        cand_shingles = shingles(question)
-        if any(
-            jaccard(cand_shingles, bench) >= args.similarity_threshold
-            or containment(cand_shingles, bench) >= args.containment_threshold
-            for bench in benchmark_shingles
+        if benchmark_index.matches(
+            _token_shingles(normalized.split()), args.similarity_threshold, args.containment_threshold
         ):
-            reject("benchmark_similarity")
+            rejection_counts["benchmark_similarity"] += 1
             continue
 
         seen_hashes.add(digest)
         for ex in examples:
             ex["statement_sha256"] = digest
-            accepted.append(ex)
-
-    # Apply per-source limits with difficulty stratification on algorithmic sources.
-    by_source: dict[str, list[dict]] = defaultdict(list)
-    for item in accepted:
-        by_source[item["source"]].append(item)
+            by_source[src_name].append(ex)
 
     sampled: list[dict] = []
     for source in args.sources:
         rows = by_source.get(source, [])
         limit = source_limits.get(source, len(rows))
-        if source in ("taco_verified", "taco", "apps"):
+        if source in ALGORITHM_SOURCES:
             chosen = sample_stratified_by_difficulty(rows, limit=limit, weights=diff_weights, rng=rng)
         else:
             rng.shuffle(rows)
@@ -806,14 +775,15 @@ def main() -> None:
         ),
         "similarity_threshold": args.similarity_threshold,
         "containment_threshold": args.containment_threshold,
-        "benchmark_shingle_count": len(benchmark_shingles),
+        "benchmark_shingle_count": len(benchmark_index.sizes),
         "protected_benchmarks": protected_counts,
         "train_count": len(train),
         "validation_count": len(validation),
         "rejections": rejection_counts,
     }
-    (args.output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
-    print(json.dumps(manifest, indent=2))
+    manifest_json = json.dumps(manifest, indent=2)
+    (args.output_dir / "manifest.json").write_text(manifest_json)
+    print(manifest_json)
 
 
 if __name__ == "__main__":
