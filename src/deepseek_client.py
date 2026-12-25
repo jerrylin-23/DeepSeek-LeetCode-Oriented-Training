@@ -1,5 +1,7 @@
 """DeepSeek API client for code generation."""
 
+from __future__ import annotations
+
 import re
 import time
 

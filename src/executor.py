@@ -1,5 +1,7 @@
 """Sandboxed code executor for running generated solutions."""
 
+from __future__ import annotations
+
 import os
 import re
 import subprocess

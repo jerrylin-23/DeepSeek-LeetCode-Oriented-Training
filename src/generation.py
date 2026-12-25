@@ -1,5 +1,7 @@
 """Shared prompt, response and retry handling for code generation."""
 
+from __future__ import annotations
+
 import hashlib
 import re
 import time
