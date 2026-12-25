@@ -1,9 +1,9 @@
 """Ollama client for local model inference."""
 
-import hashlib
+from __future__ import annotations
+
 import json
 import time
-from typing import Optional
 
 try:
     import requests
@@ -12,33 +12,22 @@ except ImportError:
 
 import config
 from src.executor import extract_code
+from src.generation import (
+    PROMPT_TEMPLATE_VERSION,
+    build_leetcode_prompt,
+    generate_with_retry,
+    prompt_template_hash,
+)
+from training.train_sft import format_base_prompt
 
-
-PROMPT_TEMPLATE_VERSION = "v2_unified_fenced"
-
-
-def build_leetcode_prompt(problem_description: str, starter_code: str) -> str:
-    """Build the unified LeetCode prompt matching SFT training interface instructions."""
-    prompt = (
-        "Complete the starter code in Python. Keep all class names, method names, "
-        "and parameter names unchanged. Output only one ```python code block with "
-        "the complete solution and no explanation.\n\n"
-        f"Problem:\n{problem_description.strip()}"
-    )
-    if starter_code and starter_code.strip():
-        prompt += f"\n\nStarter code:\n```python\n{starter_code.strip()}\n```"
-    return prompt
-
-
-def prompt_template_hash() -> str:
-    """Stable short hash identifying the prompt template version."""
-    return hashlib.sha256(PROMPT_TEMPLATE_VERSION.encode()).hexdigest()[:8]
+__all__ = [
+    "PROMPT_TEMPLATE_VERSION", "OllamaClient", "build_leetcode_prompt",
+    "ensure_models_available", "prompt_template_hash",
+]
 
 
 class OllamaClient:
-    """Client for interacting with local Ollama models."""
-
-    def __init__(self, base_url: Optional[str] = None, num_ctx: int = 8192):
+    def __init__(self, base_url: str | None = None, num_ctx: int = 8192):
         if requests is None:
             raise ImportError("Install `requests` (`pip install -r requirements.txt`) to use OllamaClient.")
         self.base_url = base_url or config.OLLAMA_BASE_URL
@@ -94,63 +83,39 @@ class OllamaClient:
         """Generate a Python solution for a LeetCode problem via Ollama."""
         prompt = self._build_prompt(problem_description, starter_code)
 
-        for attempt in range(max_retries):
-            try:
-                start_time = time.time()
-                options = {
-                    "temperature": temperature,
-                    "num_predict": max_new_tokens,
-                    "num_ctx": self.num_ctx,
-                }
-                if temperature > 0:
-                    options["top_p"] = top_p
+        options = {
+            "temperature": temperature,
+            "num_predict": max_new_tokens,
+            "num_ctx": self.num_ctx,
+        }
+        if temperature > 0:
+            options["top_p"] = top_p
+        payload = {"model": model, "prompt": prompt, "stream": False, "options": options}
 
-                response = requests.post(
-                    f"{self.base_url}/api/generate",
-                    json={
-                        "model": model,
-                        "prompt": prompt,
-                        "stream": False,
-                        "options": options,
-                    },
-                    timeout=config.GENERATION_TIMEOUT,
-                )
-                response.raise_for_status()
+        def generate():
+            start = time.perf_counter()
+            response = requests.post(
+                f"{self.base_url}/api/generate", json=payload, timeout=config.GENERATION_TIMEOUT,
+            )
+            response.raise_for_status()
+            elapsed = time.perf_counter() - start
+            result = response.json()
+            self.last_meta = {
+                "stop_reason": result.get("done_reason"),
+                "prompt_tokens": result.get("prompt_eval_count"),
+                "generated_tokens": result.get("eval_count"),
+                "num_ctx": self.num_ctx,
+                "prompt_hash": prompt_template_hash(),
+            }
+            return extract_code(result.get("response", ""), entry_point, starter_code), elapsed
 
-                response_time = time.time() - start_time
-                result = response.json()
-                raw_text = result.get("response", "")
-                self.last_meta = {
-                    "stop_reason": result.get("done_reason"),
-                    "prompt_tokens": result.get("prompt_eval_count"),
-                    "generated_tokens": result.get("eval_count"),
-                    "num_ctx": self.num_ctx,
-                    "prompt_hash": prompt_template_hash(),
-                }
-                code = extract_code(raw_text, entry_point=entry_point, starter_code=starter_code)
-                return code, response_time
-
-            except requests.exceptions.Timeout:
-                if attempt < max_retries - 1:
-                    print(f"Timeout on attempt {attempt + 1}. Retrying...")
-                else:
-                    raise
-            except Exception as e:
-                if attempt < max_retries - 1:
-                    print(f"Attempt {attempt + 1} failed: {e}. Retrying...")
-                    time.sleep(2)
-                else:
-                    raise
-
-        return "", 0.0
+        return generate_with_retry(generate, max_retries, timeout_error=requests.exceptions.Timeout)
 
     def _build_prompt(self, problem_description: str, starter_code: str) -> str:
-        """Build the prompt matching DeepSeek-Coder base SFT formatting (`### Instruction` / `### Response`)."""
-        user_content = build_leetcode_prompt(problem_description, starter_code)
-        return f"### Instruction:\n{user_content}\n\n### Response:\n```python\n"
+        return format_base_prompt(build_leetcode_prompt(problem_description, starter_code))
 
 
-def ensure_models_available(models: list[str], client: Optional[OllamaClient] = None):
+def ensure_models_available(models: list[str], client: OllamaClient | None = None):
     """Ensure all required models are available in Ollama."""
     if client is None:
         client = OllamaClient()

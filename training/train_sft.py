@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""
-Improved DeepSeek-Coder-6.7B (and Qwen2.5-Coder) SFT trainer with:
-- Exact completion-only loss masking (works reliably on trl==0.15.2+)
-- Safe distinct pad_token mapping (uses built-in <pad> on DeepSeek-Coder / <|endoftext|> on Qwen
-  without resizing embeddings, so EOS always receives loss)
-- Consistent base-model prompt (`### Instruction` / `### Response` + open ```python fence)
-  matching Colab HF evaluation and Ollama GGUF inference character-for-character
-- Automatic GPU-tier profile selection (Colab T4 16GB, L4 24GB, A100 40GB/80GB)
-- Real 30-step smoke test with non-zero lora_B and label-mask assertions
-- Automatic checkpoint resume for Colab disconnect safety
-"""
+"""Completion-only LoRA and QLoRA training for base and chat models."""
 
 from __future__ import annotations
 
@@ -20,8 +10,7 @@ import os
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Optional
-
+from typing import Any
 
 DEFAULT_BASE_MODEL = "deepseek-ai/deepseek-coder-6.7b-base"
 
@@ -69,6 +58,13 @@ PROFILES = {
 }
 
 
+def read_jsonl(path: Path):
+    with path.open() as handle:
+        for line in handle:
+            if line.strip():
+                yield json.loads(line)
+
+
 def detect_gpu_profile(vram_gb: float) -> str:
     """Choose a safe hardware profile from GPU VRAM."""
     if vram_gb >= 70:
@@ -78,6 +74,25 @@ def detect_gpu_profile(vram_gb: float) -> str:
     if vram_gb >= 20:
         return "colab_l4"
     return "colab_t4"
+
+
+def model_load_kwargs(compute_dtype, token: str | None, load_in_4bit: bool) -> dict:
+    kwargs = {
+        "torch_dtype": compute_dtype,
+        "device_map": "auto",
+        "token": token,
+        "trust_remote_code": True,
+    }
+    if load_in_4bit:
+        from transformers import BitsAndBytesConfig
+
+        kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=compute_dtype,
+            bnb_4bit_use_double_quant=True,
+        )
+    return kwargs
 
 
 def configure_tokenizer_pad_token(tokenizer: Any) -> str:
@@ -101,25 +116,12 @@ def configure_tokenizer_pad_token(tokenizer: Any) -> str:
     return "<|pad|>"
 
 
-def format_base_model_pair(
-    user_content: str,
-    assistant_content: str,
-    bos_token: str = "",
-    eos_token: str = "",
-) -> tuple[str, str]:
-    """
-    Canonical prompt/completion formatting for pretrained base models (such as
-    `deepseek-ai/deepseek-coder-6.7b-base`) without a chat template.
+def format_base_prompt(user_content: str, bos_token: str = "") -> str:
+    # Opening the fence in the prompt keeps the first generated token inside the code.
+    return f"{bos_token}### Instruction:\n{user_content.strip()}\n\n### Response:\n```python\n"
 
-    Opens the ```python fence inside the prompt so both raw base and fine-tuned
-    models start writing Python code on token 1 and stop cleanly at ``` + EOS.
-    """
-    prompt_text = (
-        f"{bos_token}### Instruction:\n"
-        f"{user_content.strip()}\n\n"
-        "### Response:\n"
-        "```python\n"
-    )
+
+def format_base_answer(assistant_content: str, eos_token: str = "") -> str:
     body = assistant_content.strip()
     if body.startswith("```python"):
         body = body[len("```python"):].lstrip("\r\n")
@@ -130,25 +132,24 @@ def format_base_model_pair(
     if body.endswith("```"):
         body = body[:-3].rstrip()
 
-    answer_text = f"{body}\n```{eos_token}"
-    return prompt_text, answer_text
+    return f"{body}\n```{eos_token}"
+
+
+def format_base_model_pair(
+    user_content: str,
+    assistant_content: str,
+    bos_token: str = "",
+    eos_token: str = "",
+) -> tuple[str, str]:
+    return format_base_prompt(user_content, bos_token), format_base_answer(assistant_content, eos_token)
 
 
 def encode_completion_only(
     messages: list[dict[str, str]],
     tokenizer: Any,
     max_seq_length: int,
-) -> Optional[dict[str, Any]]:
-    """
-    Pre-tokenize an example so cross-entropy loss is computed ONLY on the final
-    assistant completion plus its EOS stop token.
-
-    - Instruct models (with `chat_template`): uses `apply_chat_template`.
-    - Base models (no `chat_template`, e.g. `deepseek-coder-6.7b-base`): uses
-      `format_base_model_pair` with BOS prefix, open ```python fence, and EOS suffix.
-
-    Returns None if the sequence exceeds `max_seq_length` so EOS is never clipped.
-    """
+) -> dict[str, Any] | None:
+    """Mask the prompt and discard overlength rows to avoid clipping the final EOS."""
     if not messages or messages[-1].get("role") != "assistant":
         return None
 
@@ -177,14 +178,13 @@ def encode_completion_only(
         )
 
     prompt_ids = tokenizer(prompt_text, add_special_tokens=False).input_ids
+    if not prompt_ids or len(prompt_ids) >= max_seq_length:
+        return None
     answer_ids = tokenizer(answer_text, add_special_tokens=False).input_ids
-    if not prompt_ids or not answer_ids:
+    if not answer_ids or len(prompt_ids) + len(answer_ids) > max_seq_length:
         return None
 
     input_ids = prompt_ids + answer_ids
-    if len(input_ids) > max_seq_length:
-        return None
-
     return {
         "input_ids": input_ids,
         "attention_mask": [1] * len(input_ids),
@@ -221,7 +221,7 @@ def verify_encoded_samples(
         by_source[src].append(row)
         loss_tokens_by_source[src] += int(row["answer_tokens"])
 
-    print("\n=== Pre-flight Completion-Only Label Check ===")
+    print("\nCompletion label check")
     for src, rows in sorted(by_source.items()):
         print(f"\nSource: {src} (rows={len(rows)}, loss_tokens={loss_tokens_by_source[src]:,})")
         for idx, row in enumerate(rows[:samples_per_source]):
@@ -249,22 +249,16 @@ def verify_encoded_samples(
     return dict(loss_tokens_by_source)
 
 
-def find_latest_checkpoint(output_dir: Path) -> Optional[str]:
+def find_latest_checkpoint(output_dir: Path) -> str | None:
     """Return path to the latest checkpoint-* subdirectory if present."""
-    if not output_dir.exists():
-        return None
-    ckpts = []
-    for p in output_dir.iterdir():
-        if p.is_dir() and p.name.startswith("checkpoint-"):
-            try:
-                step = int(p.name.split("-", 1)[1])
-                ckpts.append((step, p))
-            except ValueError:
-                continue
-    if not ckpts:
-        return None
-    ckpts.sort(key=lambda item: item[0])
-    return str(ckpts[-1][1])
+    latest = None
+    latest_step = -1
+    for path in output_dir.glob("checkpoint-*"):
+        suffix = path.name.removeprefix("checkpoint-")
+        if suffix.isdecimal() and int(suffix) > latest_step and path.is_dir():
+            latest_step = int(suffix)
+            latest = str(path)
+    return latest
 
 
 def verify_nonzero_lora_updates(model: Any) -> float:
@@ -275,8 +269,7 @@ def verify_nonzero_lora_updates(model: Any) -> float:
         if "lora_B" in name:
             lora_b_count += 1
             norm = float(param.detach().float().norm().item())
-            if norm > max_norm:
-                max_norm = norm
+            max_norm = max(max_norm, norm)
     if lora_b_count == 0:
         raise RuntimeError("No lora_B parameters found on model.")
     if max_norm == 0.0 or not math.isfinite(max_norm):
@@ -325,7 +318,6 @@ def main() -> None:
     from transformers import (
         AutoModelForCausalLM,
         AutoTokenizer,
-        BitsAndBytesConfig,
         DataCollatorForSeq2Seq,
     )
     from trl import SFTConfig, SFTTrainer
@@ -340,10 +332,9 @@ def main() -> None:
     use_tf32 = torch.cuda.get_device_capability()[0] >= 8
 
     profile_name = detect_gpu_profile(vram_gb) if args.profile == "auto" else args.profile
-    cfg = dict(PROFILES[profile_name])
+    cfg = PROFILES[profile_name]
 
     model_id = args.model or cfg["model"]
-    # If caller overrides to a 14B model on <= 45 GB VRAM, default to 4-bit unless --no-4bit was set.
     default_4bit = cfg["load_in_4bit"] or ("14b" in model_id.lower() and vram_gb < 70)
     load_in_4bit = True if args.load_in_4bit else (False if args.no_4bit else default_4bit)
     max_seq_length = args.max_seq_length or cfg["max_seq_length"]
@@ -358,13 +349,11 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     hf_token = os.getenv("HF_TOKEN")
 
-    print("=" * 60)
     print(f"GPU: {gpu_name} ({vram_gb:.1f} GB VRAM) -> profile={profile_name}")
     print(f"Model: {model_id} | 4-bit QLoRA: {load_in_4bit} | dtype: {compute_dtype}")
     print(f"LoRA r={lora_r}, alpha={lora_alpha} | lr={learning_rate} | max_seq={max_seq_length}")
     print(f"Batch: {batch_size} x {grad_accum} = {batch_size * grad_accum} | smoke={args.smoke}")
     print(f"Run dir: {run_dir}")
-    print("=" * 60)
 
     tokenizer = AutoTokenizer.from_pretrained(
         model_id,
@@ -381,14 +370,14 @@ def main() -> None:
     )
 
     def load_and_encode(jsonl_path: Path) -> tuple[list[dict[str, Any]], int]:
-        raw_rows = [json.loads(line) for line in jsonl_path.read_text().splitlines() if line.strip()]
         encoded = []
-        for row in raw_rows:
+        count = 0
+        for count, row in enumerate(read_jsonl(jsonl_path), start=1):
             item = encode_completion_only(row["messages"], tokenizer, max_seq_length)
             if item is not None:
                 item["source"] = row.get("source", "unknown")
                 encoded.append(item)
-        return encoded, len(raw_rows)
+        return encoded, count
 
     train_encoded, train_raw_n = load_and_encode(args.data_dir / "train.jsonl")
     val_encoded, val_raw_n = load_and_encode(args.data_dir / "validation.jsonl")
@@ -400,34 +389,18 @@ def main() -> None:
     print("Completion loss-token share by source:", loss_share)
 
     def to_hf_dataset(rows: list[dict[str, Any]]) -> Dataset:
-        return Dataset.from_list([
-            {
-                "input_ids": r["input_ids"],
-                "attention_mask": r["attention_mask"],
-                "labels": r["labels"],
-            }
-            for r in rows
-        ])
+        return Dataset.from_dict({
+            key: [row[key] for row in rows] for key in ("input_ids", "attention_mask", "labels")
+        })
 
     train_ds = to_hf_dataset(train_encoded)
     val_ds = to_hf_dataset(val_encoded[:200] if args.smoke else val_encoded)
 
-    model_kwargs: dict[str, Any] = {
-        "torch_dtype": compute_dtype,
-        "device_map": "auto",
-        "revision": args.model_revision,
-        "token": hf_token,
-        "trust_remote_code": True,
-    }
-    if load_in_4bit:
-        model_kwargs["quantization_config"] = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=compute_dtype,
-            bnb_4bit_use_double_quant=True,
-        )
+    del train_encoded, val_encoded
 
-    model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id, revision=args.model_revision, **model_load_kwargs(compute_dtype, hf_token, load_in_4bit)
+    )
     if len(tokenizer) > model.get_input_embeddings().weight.shape[0]:
         model.resize_token_embeddings(len(tokenizer))
 
@@ -557,9 +530,9 @@ def main() -> None:
         "training_minutes": round(elapsed_sec / 60.0, 2),
         "adapter_dir": str(adapter_dir),
     }
-    (run_dir / "run_summary.json").write_text(json.dumps(run_summary, indent=2))
-    print("\n=== Training Complete ===")
-    print(json.dumps(run_summary, indent=2))
+    summary = json.dumps(run_summary, indent=2)
+    (run_dir / "run_summary.json").write_text(summary)
+    print(summary)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ import config
 from src.benchmark import run_benchmark
 from src.dataset import load_benchmark_split
 from src.executor import verify_harness
-from src.reporter import generate_report
+from src.reporter import generate_report, render_report
 
 
 def main():
@@ -167,7 +167,7 @@ def main():
         return 1
 
     report_path = run_file.with_suffix(".md")
-    report = generate_report(run_file, report_path)
+    report = render_report([vars(row) for row in results], run_file, report_path)
     print(report)
     passed = sum(1 for r in results if r.passed)
     print(f"Total passed across all rows: {passed}/{len(results)}")
